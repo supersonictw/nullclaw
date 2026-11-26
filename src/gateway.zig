@@ -2871,6 +2871,7 @@ fn initLocalAgentRuntime(
         .backend_name = cfg.memory.backend,
         .sandbox_backend = cfg.security.sandbox.backend,
         .sandbox_enabled = cfg.sandboxEnabled(),
+        .line_configs = cfg.channels.line,
     }) catch &.{};
     errdefer if (tools_slice.len > 0) tools_mod.deinitTools(allocator, tools_slice);
 
@@ -4345,6 +4346,94 @@ fn linePeerMetadata(evt: channels.line.LineEvent, peer_buf: []u8) struct {
     };
 }
 
+fn resolveLineInboundContent(
+    allocator: std.mem.Allocator,
+    access_token: []const u8,
+    media_dir: ?[]const u8,
+    line_target: []const u8,
+    uid: []const u8,
+    evt: channels.line.LineEvent,
+) !?[]u8 {
+    if (evt.message_text) |text| {
+        const pending = channels.line.takeUnconsumedRecentMedia(
+            allocator,
+            line_target,
+            uid,
+            channels.line.MEDIA_AUTO_ATTACH_TTL_MS,
+        ) catch return try allocator.dupe(u8, text);
+        defer {
+            for (pending) |*p| {
+                var item = p.*;
+                item.deinit(allocator);
+            }
+            allocator.free(pending);
+        }
+
+        if (pending.len == 0) {
+            return try allocator.dupe(u8, text);
+        }
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        for (pending) |item| {
+            if (channels.line.LineChannel.downloadMessageContent(
+                allocator,
+                access_token,
+                item.message_id,
+                item.message_type,
+                item.file_name,
+                media_dir,
+            )) |local_path| {
+                defer allocator.free(local_path);
+                const marker = try channels.line.LineChannel.formatMediaMarker(
+                    allocator,
+                    item.message_type,
+                    local_path,
+                    item.file_name,
+                );
+                defer allocator.free(marker);
+                try buf.appendSlice(allocator, marker);
+                try buf.append(allocator, '\n');
+            }
+        }
+
+        try buf.appendSlice(allocator, text);
+        return try buf.toOwnedSlice(allocator);
+    }
+
+    if (evt.isMediaMessage()) {
+        const msg_id = evt.message_id orelse return null;
+        const msg_type = evt.message_type orelse return null;
+        channels.line.markRecentMediaConsumed(msg_id);
+
+        if (channels.line.LineChannel.downloadMessageContent(
+            allocator,
+            access_token,
+            msg_id,
+            msg_type,
+            evt.file_name,
+            media_dir,
+        )) |local_path| {
+            defer allocator.free(local_path);
+            return try channels.line.LineChannel.formatMediaMarker(
+                allocator,
+                msg_type,
+                local_path,
+                evt.file_name,
+            );
+        }
+
+        return try std.fmt.allocPrint(
+            allocator,
+            "[LINE {s} message_id={s} (download failed)]",
+            .{ msg_type, msg_id },
+        );
+    }
+
+    return null;
+}
+
 fn handleLineWebhookRoute(ctx: *WebhookHandlerContext) void {
     if (!build_options.enable_channel_line) {
         ctx.response_status = "404 Not Found";
@@ -4417,15 +4506,40 @@ fn handleLineWebhookRoute(ctx: *WebhookHandlerContext) void {
         };
         for (events) |evt| {
             if (!lineSenderAllowed(line_allow_from, evt)) continue;
+            const uid = evt.user_id orelse "unknown";
+            const line_target = lineReplyTarget(evt);
+
+            if (evt.isMediaMessage()) {
+                if (evt.message_id) |mid| {
+                    channels.line.recordRecentMedia(line_target, uid, mid, evt.message_type.?, evt.file_name);
+                }
+            }
+
             if (!lineEventAllowedByMention(line_require_mention, evt)) continue;
-            if (evt.message_text) |text| {
+
+            var media_dir_owned: ?[]u8 = null;
+            defer if (media_dir_owned) |d| ctx.req_allocator.free(d);
+            const media_dir: ?[]const u8 = if (ctx.config_opt) |cfg| blk: {
+                if (cfg.workspace_dir.len == 0) break :blk null;
+                media_dir_owned = std.fs.path.join(ctx.req_allocator, &.{ cfg.workspace_dir, ".line_media" }) catch null;
+                break :blk media_dir_owned;
+            } else null;
+
+            const text_opt = resolveLineInboundContent(
+                ctx.req_allocator,
+                line_access_token,
+                media_dir,
+                line_target,
+                uid,
+                evt,
+            ) catch null;
+            if (text_opt) |text| {
+                defer ctx.req_allocator.free(text);
                 var kb: [128]u8 = undefined;
                 const line_cfg_opt: ?*const Config = if (ctx.config_opt) |cfg| cfg else null;
                 const routed_key = lineSessionKeyRouted(ctx.req_allocator, &kb, evt, line_cfg_opt, line_account_id);
                 defer routed_key.deinit(ctx.req_allocator);
                 const sk = routed_key.key;
-                const uid = evt.user_id orelse "unknown";
-                const line_target = lineReplyTarget(evt);
                 if (evt.reply_token) |rt| {
                     if (!std.mem.eql(u8, line_target, "unknown")) {
                         channels.line.cacheReplyToken(line_target, rt);
@@ -4452,7 +4566,7 @@ fn handleLineWebhookRoute(ctx: *WebhookHandlerContext) void {
                             line_ch.startTyping(sender_uid) catch {};
                         }
                     }
-                    const conversation_context: ?ConversationContext = simpleConversationContext(
+                    var conversation_context: ?ConversationContext = simpleConversationContext(
                         "line",
                         line_account_id,
                         line_peer.id,
@@ -4460,6 +4574,9 @@ fn handleLineWebhookRoute(ctx: *WebhookHandlerContext) void {
                         !std.mem.eql(u8, line_peer.kind, "direct"),
                         if (!std.mem.eql(u8, line_peer.kind, "direct")) line_peer.id else null,
                     );
+                    if (conversation_context) |*cc| {
+                        cc.sender_id = evt.user_id;
+                    }
                     const reply: ?[]const u8 = sm.processInboundMessage(sk, text, conversation_context) catch |err| blk: {
                         if (evt.reply_token) |rt| {
                             var line_ch = channels.line.LineChannel.init(ctx.req_allocator, .{
@@ -8745,6 +8862,85 @@ test "line webhook with require_mention blocks unmentioned group messages but al
 
     const cached_dm = channels.line.takeReplyToken(dm_user_id, &token_buf) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("dm_token", cached_dm);
+}
+
+test "line webhook records unmentioned group media and auto-attaches on subsequent mention" {
+    if (!build_options.enable_channel_line) return error.SkipZigTest;
+
+    channels.line.resetReplyTokenCacheForTest();
+    defer channels.line.resetReplyTokenCacheForTest();
+    channels.line.resetMediaCacheForTest();
+    defer channels.line.resetMediaCacheForTest();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const req_allocator = arena.allocator();
+
+    var eb = bus_mod.Bus.init();
+    defer eb.close();
+
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+    state.event_bus = &eb;
+
+    const allow_from = [_][]const u8{"*"};
+    state.line_allow_from = &allow_from;
+    state.line_access_token = "test-token";
+    state.line_require_mention = true;
+
+    const group_id = "C" ++ ("4" ** 32);
+    const user_id = "U" ++ ("5" ** 32);
+
+    // 1. User sends an image in group (no mention possible in LINE) -> recorded, not published to bus
+    const img_body =
+        \\{"events":[{"type":"message","replyToken":"img_tok","source":{"type":"group","groupId":"
+    ++ group_id ++
+        \\","userId":"
+    ++ user_id ++
+        \\"},"timestamp":1700000000000,"message":{"id":"img777","type":"image"}}]}
+    ;
+    const img_raw = "POST /line HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ img_body;
+    var img_ctx = WebhookHandlerContext{
+        .root_allocator = req_allocator,
+        .req_allocator = req_allocator,
+        .raw_request = img_raw,
+        .method = "POST",
+        .target = "/line",
+        .config_opt = null,
+        .state = &state,
+        .session_mgr_opt = null,
+        .client_identifier = "line-media-img-test",
+    };
+    handleLineWebhookRoute(&img_ctx);
+
+    try std.testing.expectEqual(@as(usize, 0), eb.inbound.depth());
+
+    // 2. User mentions the bot -> image is auto-attached as [IMAGE:...] before the text
+    const mention_body =
+        \\{"events":[{"type":"message","replyToken":"mention_tok","source":{"type":"group","groupId":"
+    ++ group_id ++
+        \\","userId":"
+    ++ user_id ++
+        \\"},"timestamp":1700000005000,"message":{"id":"txt888","type":"text","text":"@bot what is this?","mention":{"mentionees":[{"index":0,"length":4,"type":"user","userId":"Ubot","isSelf":true}]}}}]}
+    ;
+    const mention_raw = "POST /line HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ mention_body;
+    var mention_ctx = WebhookHandlerContext{
+        .root_allocator = req_allocator,
+        .req_allocator = req_allocator,
+        .raw_request = mention_raw,
+        .method = "POST",
+        .target = "/line",
+        .config_opt = null,
+        .state = &state,
+        .session_mgr_opt = null,
+        .client_identifier = "line-media-mention-test",
+    };
+    handleLineWebhookRoute(&mention_ctx);
+
+    const inbound = eb.consumeInbound() orelse return error.TestUnexpectedResult;
+    defer inbound.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, inbound.content, "[IMAGE:/tmp/line_test_img777.jpg]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inbound.content, "@bot what is this?") != null);
 }
 
 test "telegramChatId extracts nested message.chat.id" {

@@ -1204,10 +1204,15 @@ pub const SessionManager = struct {
             break :blk chat_id;
         } else chat_id;
 
+        const sender_id = if (conversation_context) |ctx| ctx.sender_id else null;
+
         for (tools) |tool| {
             if (std.mem.eql(u8, tool.name(), "schedule")) {
                 const schedule_tool: *tools_mod.schedule.ScheduleTool = @ptrCast(@alignCast(tool.ptr));
                 schedule_tool.setContext(channel, account_id, chat_id, peer_kind, peer_id, null);
+            } else if (std.mem.eql(u8, tool.name(), "line_media")) {
+                const line_media_tool: *tools_mod.line_media.LineMediaTool = @ptrCast(@alignCast(tool.ptr));
+                line_media_tool.setContext(channel, account_id, chat_id, sender_id);
             }
         }
     }
@@ -1308,6 +1313,7 @@ pub const SessionManager = struct {
             .backend_name = self.config.memory.backend,
             .sandbox_backend = self.config.security.sandbox.backend,
             .sandbox_enabled = self.config.sandboxEnabled(),
+            .line_configs = self.config.channels.line,
         }) catch &.{};
         errdefer if (runtime_tools.len > 0) tools_mod.deinitTools(self.allocator, runtime_tools);
 

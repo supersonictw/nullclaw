@@ -105,6 +105,336 @@ pub fn resetReplyTokenCacheForTest() void {
     g_reply_cache_count = 0;
 }
 
+// ── Recent Media Cache ─────────────────────────────────────────
+// Stores lightweight metadata (messageId, type, sender, fileName, timestamp) for
+// incoming LINE media messages (image, video, audio, file) so unmentioned group
+// media can be recorded without triggering an LLM turn and fetched later on demand
+// or auto-attached when the sender mentions the bot.
+
+pub const MAX_MEDIA_ID_LEN: usize = 64;
+pub const MAX_MEDIA_TYPE_LEN: usize = 16;
+pub const MAX_MEDIA_FILE_NAME_LEN: usize = 128;
+pub const MEDIA_CACHE_SIZE: usize = 64;
+pub const MEDIA_AUTO_ATTACH_TTL_MS: i64 = 5 * 60 * std.time.ms_per_s;
+pub const MEDIA_HISTORY_TTL_MS: i64 = 30 * 60 * std.time.ms_per_s;
+
+const MediaRecord = struct {
+    chat_id: [MAX_REPLY_TARGET_LEN]u8,
+    chat_id_len: u8,
+    user_id: [MAX_REPLY_TARGET_LEN]u8,
+    user_id_len: u8,
+    message_id: [MAX_MEDIA_ID_LEN]u8,
+    message_id_len: u8,
+    message_type: [MAX_MEDIA_TYPE_LEN]u8,
+    message_type_len: u8,
+    file_name: [MAX_MEDIA_FILE_NAME_LEN]u8,
+    file_name_len: u16,
+    received_at_ms: i64,
+    consumed: bool,
+};
+
+pub const MediaSummary = struct {
+    chat_id: []const u8,
+    user_id: []const u8,
+    message_id: []const u8,
+    message_type: []const u8,
+    file_name: ?[]const u8,
+    received_at_ms: i64,
+    consumed: bool,
+
+    pub fn deinit(self: *MediaSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.chat_id);
+        allocator.free(self.user_id);
+        allocator.free(self.message_id);
+        allocator.free(self.message_type);
+        if (self.file_name) |fnm| allocator.free(fnm);
+    }
+
+    fn fromRecord(allocator: std.mem.Allocator, rec: *const MediaRecord) !MediaSummary {
+        const chat_id = try allocator.dupe(u8, rec.chat_id[0..rec.chat_id_len]);
+        errdefer allocator.free(chat_id);
+        const user_id = try allocator.dupe(u8, rec.user_id[0..rec.user_id_len]);
+        errdefer allocator.free(user_id);
+        const message_id = try allocator.dupe(u8, rec.message_id[0..rec.message_id_len]);
+        errdefer allocator.free(message_id);
+        const message_type = try allocator.dupe(u8, rec.message_type[0..rec.message_type_len]);
+        errdefer allocator.free(message_type);
+        const file_name = if (rec.file_name_len > 0)
+            try allocator.dupe(u8, rec.file_name[0..rec.file_name_len])
+        else
+            null;
+        return .{
+            .chat_id = chat_id,
+            .user_id = user_id,
+            .message_id = message_id,
+            .message_type = message_type,
+            .file_name = file_name,
+            .received_at_ms = rec.received_at_ms,
+            .consumed = rec.consumed,
+        };
+    }
+};
+
+var g_media_cache_mu: std_compat.sync.Mutex = .{};
+var g_media_cache: [MEDIA_CACHE_SIZE]MediaRecord = undefined;
+var g_media_cache_count: usize = 0;
+
+fn pruneExpiredMediaLocked(now_ms: i64) void {
+    var i: usize = 0;
+    while (i < g_media_cache_count) {
+        if (now_ms - g_media_cache[i].received_at_ms > MEDIA_HISTORY_TTL_MS) {
+            const last = g_media_cache_count - 1;
+            if (i != last) {
+                g_media_cache[i] = g_media_cache[last];
+            }
+            g_media_cache_count = last;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn recordRecentMedia(
+    chat_id: []const u8,
+    user_id: []const u8,
+    message_id: []const u8,
+    message_type: []const u8,
+    file_name: ?[]const u8,
+) void {
+    recordRecentMediaAt(chat_id, user_id, message_id, message_type, file_name, std_compat.time.milliTimestamp());
+}
+
+pub fn recordRecentMediaAt(
+    chat_id: []const u8,
+    user_id: []const u8,
+    message_id: []const u8,
+    message_type: []const u8,
+    file_name: ?[]const u8,
+    now_ms: i64,
+) void {
+    if (chat_id.len == 0 or chat_id.len > MAX_REPLY_TARGET_LEN) return;
+    if (user_id.len == 0 or user_id.len > MAX_REPLY_TARGET_LEN) return;
+    if (message_id.len == 0 or message_id.len > MAX_MEDIA_ID_LEN) return;
+    if (message_type.len == 0 or message_type.len > MAX_MEDIA_TYPE_LEN) return;
+
+    const trimmed_file_name: []const u8 = if (file_name) |fnm|
+        fnm[0..@min(fnm.len, MAX_MEDIA_FILE_NAME_LEN)]
+    else
+        "";
+
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+
+    pruneExpiredMediaLocked(now_ms);
+
+    // Deduplicate by message_id if already recorded
+    for (g_media_cache[0..g_media_cache_count]) |*rec| {
+        if (std.mem.eql(u8, rec.message_id[0..rec.message_id_len], message_id)) {
+            rec.received_at_ms = now_ms;
+            return;
+        }
+    }
+
+    const idx: usize = if (g_media_cache_count < g_media_cache.len) blk: {
+        const next = g_media_cache_count;
+        g_media_cache_count += 1;
+        break :blk next;
+    } else blk: {
+        var oldest_idx: usize = 0;
+        var oldest_time = g_media_cache[0].received_at_ms;
+        for (g_media_cache[1..], 1..) |rec, j| {
+            if (rec.received_at_ms < oldest_time) {
+                oldest_time = rec.received_at_ms;
+                oldest_idx = j;
+            }
+        }
+        break :blk oldest_idx;
+    };
+
+    var rec = &g_media_cache[idx];
+    @memcpy(rec.chat_id[0..chat_id.len], chat_id);
+    rec.chat_id_len = @intCast(chat_id.len);
+    @memcpy(rec.user_id[0..user_id.len], user_id);
+    rec.user_id_len = @intCast(user_id.len);
+    @memcpy(rec.message_id[0..message_id.len], message_id);
+    rec.message_id_len = @intCast(message_id.len);
+    @memcpy(rec.message_type[0..message_type.len], message_type);
+    rec.message_type_len = @intCast(message_type.len);
+    if (trimmed_file_name.len > 0) {
+        @memcpy(rec.file_name[0..trimmed_file_name.len], trimmed_file_name);
+    }
+    rec.file_name_len = @intCast(trimmed_file_name.len);
+    rec.received_at_ms = now_ms;
+    rec.consumed = false;
+}
+
+pub fn markRecentMediaConsumed(message_id: []const u8) void {
+    if (message_id.len == 0) return;
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+    for (g_media_cache[0..g_media_cache_count]) |*rec| {
+        if (std.mem.eql(u8, rec.message_id[0..rec.message_id_len], message_id)) {
+            rec.consumed = true;
+            return;
+        }
+    }
+}
+
+pub fn listRecentMedia(
+    allocator: std.mem.Allocator,
+    chat_id: ?[]const u8,
+    max_items: usize,
+) ![]MediaSummary {
+    return listRecentMediaAt(allocator, chat_id, max_items, std_compat.time.milliTimestamp());
+}
+
+pub fn listRecentMediaAt(
+    allocator: std.mem.Allocator,
+    chat_id: ?[]const u8,
+    max_items: usize,
+    now_ms: i64,
+) ![]MediaSummary {
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+
+    pruneExpiredMediaLocked(now_ms);
+
+    var matches: std.ArrayListUnmanaged(MediaSummary) = .empty;
+    errdefer {
+        for (matches.items) |*item| item.deinit(allocator);
+        matches.deinit(allocator);
+    }
+
+    for (g_media_cache[0..g_media_cache_count]) |*rec| {
+        if (chat_id) |cid| {
+            if (cid.len > 0 and !std.mem.eql(u8, rec.chat_id[0..rec.chat_id_len], cid)) continue;
+        }
+        try matches.append(allocator, try MediaSummary.fromRecord(allocator, rec));
+    }
+
+    // Sort newest-first
+    std.mem.sort(MediaSummary, matches.items, {}, struct {
+        fn lessThan(_: void, a: MediaSummary, b: MediaSummary) bool {
+            return a.received_at_ms > b.received_at_ms;
+        }
+    }.lessThan);
+
+    if (max_items > 0 and matches.items.len > max_items) {
+        for (matches.items[max_items..]) |*item| item.deinit(allocator);
+        matches.shrinkAndFree(allocator, max_items);
+    }
+
+    return try matches.toOwnedSlice(allocator);
+}
+
+pub fn findRecentMedia(
+    allocator: std.mem.Allocator,
+    chat_id: ?[]const u8,
+    message_id: ?[]const u8,
+    preferred_user_id: ?[]const u8,
+) !?MediaSummary {
+    return findRecentMediaAt(allocator, chat_id, message_id, preferred_user_id, std_compat.time.milliTimestamp());
+}
+
+pub fn findRecentMediaAt(
+    allocator: std.mem.Allocator,
+    chat_id: ?[]const u8,
+    message_id: ?[]const u8,
+    preferred_user_id: ?[]const u8,
+    now_ms: i64,
+) !?MediaSummary {
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+
+    pruneExpiredMediaLocked(now_ms);
+
+    var best_user_idx: ?usize = null;
+    var best_chat_idx: ?usize = null;
+
+    for (g_media_cache[0..g_media_cache_count], 0..) |*rec, i| {
+        if (message_id) |mid| {
+            if (std.mem.eql(u8, rec.message_id[0..rec.message_id_len], mid)) {
+                return try MediaSummary.fromRecord(allocator, rec);
+            }
+            continue;
+        }
+
+        if (chat_id) |cid| {
+            if (cid.len > 0 and !std.mem.eql(u8, rec.chat_id[0..rec.chat_id_len], cid)) continue;
+        }
+
+        if (best_chat_idx == null or rec.received_at_ms > g_media_cache[best_chat_idx.?].received_at_ms) {
+            best_chat_idx = i;
+        }
+        if (preferred_user_id) |uid| {
+            if (uid.len > 0 and std.mem.eql(u8, rec.user_id[0..rec.user_id_len], uid)) {
+                if (best_user_idx == null or rec.received_at_ms > g_media_cache[best_user_idx.?].received_at_ms) {
+                    best_user_idx = i;
+                }
+            }
+        }
+    }
+
+    if (message_id != null) return null;
+    const chosen_idx = best_user_idx orelse best_chat_idx orelse return null;
+    return try MediaSummary.fromRecord(allocator, &g_media_cache[chosen_idx]);
+}
+
+pub fn takeUnconsumedRecentMedia(
+    allocator: std.mem.Allocator,
+    chat_id: []const u8,
+    user_id: []const u8,
+    max_age_ms: i64,
+) ![]MediaSummary {
+    return takeUnconsumedRecentMediaAt(allocator, chat_id, user_id, max_age_ms, std_compat.time.milliTimestamp());
+}
+
+pub fn takeUnconsumedRecentMediaAt(
+    allocator: std.mem.Allocator,
+    chat_id: []const u8,
+    user_id: []const u8,
+    max_age_ms: i64,
+    now_ms: i64,
+) ![]MediaSummary {
+    if (chat_id.len == 0 or user_id.len == 0) return &.{};
+
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+
+    pruneExpiredMediaLocked(now_ms);
+
+    var taken: std.ArrayListUnmanaged(MediaSummary) = .empty;
+    errdefer {
+        for (taken.items) |*item| item.deinit(allocator);
+        taken.deinit(allocator);
+    }
+
+    for (g_media_cache[0..g_media_cache_count]) |*rec| {
+        if (rec.consumed) continue;
+        if (now_ms - rec.received_at_ms > max_age_ms) continue;
+        if (!std.mem.eql(u8, rec.chat_id[0..rec.chat_id_len], chat_id)) continue;
+        if (!std.mem.eql(u8, rec.user_id[0..rec.user_id_len], user_id)) continue;
+        try taken.append(allocator, try MediaSummary.fromRecord(allocator, rec));
+        rec.consumed = true;
+    }
+
+    // Sort oldest-first (chronological order of upload)
+    std.mem.sort(MediaSummary, taken.items, {}, struct {
+        fn lessThan(_: void, a: MediaSummary, b: MediaSummary) bool {
+            return a.received_at_ms < b.received_at_ms;
+        }
+    }.lessThan);
+
+    return try taken.toOwnedSlice(allocator);
+}
+
+pub fn resetMediaCacheForTest() void {
+    if (!builtin.is_test) return;
+    g_media_cache_mu.lock();
+    defer g_media_cache_mu.unlock();
+    g_media_cache_count = 0;
+}
+
 fn buildReplyRequestBody(allocator: std.mem.Allocator, reply_token: []const u8, text: []const u8) ![]u8 {
     var body_list: std.ArrayListUnmanaged(u8) = .empty;
     errdefer body_list.deinit(allocator);
@@ -171,6 +501,7 @@ pub const LineChannel = struct {
     pub const REPLY_URL = "https://api.line.me/v2/bot/message/reply";
     pub const PUSH_URL = "https://api.line.me/v2/bot/message/push";
     pub const LOADING_URL = "https://api.line.me/v2/bot/chat/loading/start";
+    pub const CONTENT_URL_BASE = "https://api-data.line.me/v2/bot/message";
     pub const MAX_MESSAGE_LEN: usize = 5000;
     pub const DEFAULT_LOADING_SECONDS: u32 = 60;
 
@@ -314,6 +645,141 @@ pub const LineChannel = struct {
     /// or when loadingSeconds expires.
     pub fn stopTyping(_: *LineChannel, _: []const u8) !void {}
 
+    // ── Media Download ─────────────────────────────────────────────
+
+    /// Build the LINE Data API content URL for a given message ID.
+    pub fn contentUrl(buf: []u8, message_id: []const u8) ![]const u8 {
+        if (!isSafeMessageId(message_id)) return error.InvalidMessageId;
+        return std.fmt.bufPrint(buf, "{s}/{s}/content", .{ CONTENT_URL_BASE, message_id });
+    }
+
+    fn isSafeMessageId(message_id: []const u8) bool {
+        if (message_id.len == 0 or message_id.len > MAX_MEDIA_ID_LEN) return false;
+        for (message_id) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+        }
+        return true;
+    }
+
+    fn detectMediaExtension(message_type: []const u8, file_name: ?[]const u8, data: []const u8) []const u8 {
+        if (std.mem.eql(u8, message_type, "image")) {
+            if (data.len >= 4 and std.mem.eql(u8, data[0..4], "\x89PNG")) return "png";
+            if (data.len >= 3 and std.mem.eql(u8, data[0..3], "\xFF\xD8\xFF")) return "jpg";
+            if (data.len >= 4 and std.mem.eql(u8, data[0..4], "GIF8")) return "gif";
+            if (data.len >= 12 and std.mem.eql(u8, data[0..4], "RIFF") and std.mem.eql(u8, data[8..12], "WEBP")) return "webp";
+            return "jpg";
+        }
+        if (std.mem.eql(u8, message_type, "video")) return "mp4";
+        if (std.mem.eql(u8, message_type, "audio")) return "m4a";
+        if (file_name) |fnm| {
+            if (std.mem.lastIndexOfScalar(u8, fnm, '.')) |dot| {
+                const ext = fnm[dot + 1 ..];
+                if (ext.len > 0 and ext.len <= 10) {
+                    var ok = true;
+                    for (ext) |c| {
+                        if (!std.ascii.isAlphanumeric(c)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) return ext;
+                }
+            }
+        }
+        return "bin";
+    }
+
+    /// Download media content from LINE Data API (`api-data.line.me`) and save it
+    /// to `output_dir` (or `/tmp` when omitted). Returns the owned local file path,
+    /// or `null` on invalid input / download failure.
+    pub fn downloadMessageContent(
+        allocator: std.mem.Allocator,
+        access_token: []const u8,
+        message_id: []const u8,
+        message_type: []const u8,
+        file_name: ?[]const u8,
+        output_dir: ?[]const u8,
+    ) ?[]u8 {
+        if (access_token.len == 0) return null;
+        if (!isSafeMessageId(message_id)) return null;
+
+        if (builtin.is_test) {
+            if (std.mem.indexOf(u8, message_id, "fail_download") != null) return null;
+            const ext = detectMediaExtension(message_type, file_name, "");
+            const dir = output_dir orelse "/tmp";
+            return std.fmt.allocPrint(allocator, "{s}/line_test_{s}.{s}", .{ dir, message_id, ext }) catch null;
+        }
+
+        var url_buf: [256]u8 = undefined;
+        const url = contentUrl(&url_buf, message_id) catch return null;
+
+        var auth_buf: [512]u8 = undefined;
+        const auth_header = std.fmt.bufPrint(&auth_buf, "Authorization: Bearer {s}", .{access_token}) catch return null;
+
+        const media_bytes = root.http_util.httpGetWithProxy(allocator, url, &.{auth_header}, null) catch |err| {
+            log.warn("downloadMessageContent failed for {s}: {}", .{ message_id, err });
+            return null;
+        };
+        defer allocator.free(media_bytes);
+
+        if (media_bytes.len == 0) return null;
+
+        const ext = detectMediaExtension(message_type, file_name, media_bytes);
+        const rand_id = std_compat.crypto.random.int(u64);
+        const dir = if (output_dir) |d| (if (d.len > 0) d else "/tmp") else "/tmp";
+
+        if (output_dir) |d| {
+            if (d.len > 0) {
+                std_compat.fs.makeDirAbsolute(d) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => {},
+                };
+            }
+        }
+
+        const local_path = std.fmt.allocPrint(allocator, "{s}/line_{s}_{x}.{s}", .{ dir, message_id, rand_id, ext }) catch return null;
+        errdefer allocator.free(local_path);
+
+        const file = std_compat.fs.createFileAbsolute(local_path, .{ .read = false }) catch |err| {
+            log.warn("failed to create LINE media file {s}: {}", .{ local_path, err });
+            allocator.free(local_path);
+            return null;
+        };
+        file.writeAll(media_bytes) catch |err| {
+            log.warn("failed to write LINE media file {s}: {}", .{ local_path, err });
+            file.close();
+            allocator.free(local_path);
+            return null;
+        };
+        file.close();
+
+        return local_path;
+    }
+
+    /// Format a downloaded media file into nullclaw's standard attachment marker.
+    pub fn formatMediaMarker(
+        allocator: std.mem.Allocator,
+        message_type: []const u8,
+        local_path: []const u8,
+        file_name: ?[]const u8,
+    ) ![]u8 {
+        if (std.mem.eql(u8, message_type, "image")) {
+            return std.fmt.allocPrint(allocator, "[IMAGE:{s}]", .{local_path});
+        }
+        if (std.mem.eql(u8, message_type, "video")) {
+            return std.fmt.allocPrint(allocator, "[VIDEO:{s}]", .{local_path});
+        }
+        if (std.mem.eql(u8, message_type, "audio")) {
+            return std.fmt.allocPrint(allocator, "[AUDIO:{s}]", .{local_path});
+        }
+        if (file_name) |fnm| {
+            if (fnm.len > 0) {
+                return std.fmt.allocPrint(allocator, "[FILE:{s}] ({s})", .{ local_path, fnm });
+            }
+        }
+        return std.fmt.allocPrint(allocator, "[FILE:{s}]", .{local_path});
+    }
+
     // ── Webhook Event Parsing ──────────────────────────────────────
 
     /// Parse a LINE webhook body and extract events.
@@ -380,6 +846,7 @@ pub const LineChannel = struct {
             var message_type: ?[]const u8 = null;
             var message_text: ?[]const u8 = null;
             var message_id: ?[]const u8 = null;
+            var file_name: ?[]const u8 = null;
             var is_mention: bool = false;
 
             if (std.mem.eql(u8, event_type, "message")) {
@@ -396,6 +863,9 @@ pub const LineChannel = struct {
                     if (std.mem.eql(u8, mt, "text")) {
                         const text_val = msg_obj.object.get("text");
                         message_text = if (text_val) |t| (if (t == .string) t.string else null) else null;
+                    } else if (std.mem.eql(u8, mt, "file")) {
+                        const fn_val = msg_obj.object.get("fileName");
+                        file_name = if (fn_val) |f| (if (f == .string) f.string else null) else null;
                     }
                 }
 
@@ -436,6 +906,7 @@ pub const LineChannel = struct {
                 .message_type = if (message_type) |mt| try allocator.dupe(u8, mt) else null,
                 .message_text = if (message_text) |mt| try allocator.dupe(u8, mt) else null,
                 .message_id = if (message_id) |mid| try allocator.dupe(u8, mid) else null,
+                .file_name = if (file_name) |fnm| try allocator.dupe(u8, fnm) else null,
                 .timestamp = timestamp,
                 .is_mention = is_mention,
             });
@@ -564,8 +1035,17 @@ pub const LineEvent = struct {
     message_type: ?[]const u8 = null,
     message_text: ?[]const u8 = null,
     message_id: ?[]const u8 = null,
+    file_name: ?[]const u8 = null,
     timestamp: u64 = 0,
     is_mention: bool = false,
+
+    pub fn isMediaMessage(self: LineEvent) bool {
+        const mt = self.message_type orelse return false;
+        return std.mem.eql(u8, mt, "image") or
+            std.mem.eql(u8, mt, "video") or
+            std.mem.eql(u8, mt, "audio") or
+            std.mem.eql(u8, mt, "file");
+    }
 
     pub fn isGroupOrRoom(self: LineEvent) bool {
         if (self.group_id != null or self.room_id != null) return true;
@@ -585,6 +1065,7 @@ pub const LineEvent = struct {
         if (self.message_type) |mt| allocator.free(mt);
         if (self.message_text) |mt| allocator.free(mt);
         if (self.message_id) |mid| allocator.free(mid);
+        if (self.file_name) |fnm| allocator.free(fnm);
     }
 };
 
@@ -1687,4 +2168,123 @@ test "line parseAndFilterEvents respects require_mention for group messages" {
     }
     try std.testing.expectEqual(@as(usize, 1), events2.len);
     try std.testing.expectEqualStrings("@bot hi", events2[0].message_text.?);
+}
+
+test "line parse file message extracts file_name" {
+    const allocator = std.testing.allocator;
+    const payload =
+        \\{"events":[{"type":"message","replyToken":"tok","source":{"type":"group","groupId":"G123","userId":"U1"},"timestamp":1700000000000,"message":{"id":"file_001","type":"file","fileName":"report.pdf","fileSize":1024}}]}
+    ;
+
+    const events = try LineChannel.parseWebhookEvents(allocator, payload);
+    defer {
+        for (events) |*e| {
+            var ev = e.*;
+            ev.deinit(allocator);
+        }
+        allocator.free(events);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expect(events[0].isMediaMessage());
+    try std.testing.expectEqualStrings("file", events[0].message_type.?);
+    try std.testing.expectEqualStrings("file_001", events[0].message_id.?);
+    try std.testing.expectEqualStrings("report.pdf", events[0].file_name.?);
+}
+
+test "line contentUrl and formatMediaMarker" {
+    const allocator = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const url = try LineChannel.contentUrl(&buf, "325708");
+    try std.testing.expectEqualStrings("https://api-data.line.me/v2/bot/message/325708/content", url);
+    try std.testing.expectError(error.InvalidMessageId, LineChannel.contentUrl(&buf, "../etc/passwd"));
+
+    const m_img = try LineChannel.formatMediaMarker(allocator, "image", "/tmp/a.jpg", null);
+    defer allocator.free(m_img);
+    try std.testing.expectEqualStrings("[IMAGE:/tmp/a.jpg]", m_img);
+
+    const m_vid = try LineChannel.formatMediaMarker(allocator, "video", "/tmp/a.mp4", null);
+    defer allocator.free(m_vid);
+    try std.testing.expectEqualStrings("[VIDEO:/tmp/a.mp4]", m_vid);
+
+    const m_aud = try LineChannel.formatMediaMarker(allocator, "audio", "/tmp/a.m4a", null);
+    defer allocator.free(m_aud);
+    try std.testing.expectEqualStrings("[AUDIO:/tmp/a.m4a]", m_aud);
+
+    const m_file = try LineChannel.formatMediaMarker(allocator, "file", "/tmp/a.pdf", "spec.pdf");
+    defer allocator.free(m_file);
+    try std.testing.expectEqualStrings("[FILE:/tmp/a.pdf] (spec.pdf)", m_file);
+}
+
+test "line recent media cache records, auto-attaches within TTL, and expires" {
+    resetMediaCacheForTest();
+    defer resetMediaCacheForTest();
+
+    const alloc = std.testing.allocator;
+    const base_ms: i64 = 1_700_000_000_000;
+
+    recordRecentMediaAt("G1", "U1", "img_1", "image", null, base_ms);
+    recordRecentMediaAt("G1", "U2", "vid_2", "video", null, base_ms + 1_000);
+    recordRecentMediaAt("G1", "U1", "file_3", "file", "notes.txt", base_ms + 2_000);
+
+    // List returns newest-first for G1
+    const listed = try listRecentMediaAt(alloc, "G1", 10, base_ms + 5_000);
+    defer {
+        for (listed) |*item| {
+            var mut = item.*;
+            mut.deinit(alloc);
+        }
+        alloc.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 3), listed.len);
+    try std.testing.expectEqualStrings("file_3", listed[0].message_id);
+    try std.testing.expectEqualStrings("vid_2", listed[1].message_id);
+    try std.testing.expectEqualStrings("img_1", listed[2].message_id);
+
+    // takeUnconsumedRecentMediaAt within 5 min returns U1's items in chronological order
+    const taken = try takeUnconsumedRecentMediaAt(alloc, "G1", "U1", MEDIA_AUTO_ATTACH_TTL_MS, base_ms + 60_000);
+    defer {
+        for (taken) |*item| {
+            var mut = item.*;
+            mut.deinit(alloc);
+        }
+        alloc.free(taken);
+    }
+    try std.testing.expectEqual(@as(usize, 2), taken.len);
+    try std.testing.expectEqualStrings("img_1", taken[0].message_id);
+    try std.testing.expectEqualStrings("file_3", taken[1].message_id);
+
+    // Second call returns empty because U1's items are marked consumed
+    const taken_again = try takeUnconsumedRecentMediaAt(alloc, "G1", "U1", MEDIA_AUTO_ATTACH_TTL_MS, base_ms + 61_000);
+    defer alloc.free(taken_again);
+    try std.testing.expectEqual(@as(usize, 0), taken_again.len);
+
+    // U2's item past 5 min TTL is NOT auto-attached, yet still available via findRecentMediaAt within 30 min
+    const taken_u2_expired = try takeUnconsumedRecentMediaAt(alloc, "G1", "U2", MEDIA_AUTO_ATTACH_TTL_MS, base_ms + MEDIA_AUTO_ATTACH_TTL_MS + 10_000);
+    defer alloc.free(taken_u2_expired);
+    try std.testing.expectEqual(@as(usize, 0), taken_u2_expired.len);
+
+    var found_u2 = (try findRecentMediaAt(alloc, "G1", null, "U2", base_ms + MEDIA_AUTO_ATTACH_TTL_MS + 10_000)).?;
+    defer found_u2.deinit(alloc);
+    try std.testing.expectEqualStrings("vid_2", found_u2.message_id);
+
+    // Past 30 min history TTL, entries are pruned
+    const after_history = try listRecentMediaAt(alloc, "G1", 10, base_ms + MEDIA_HISTORY_TTL_MS + 10_000);
+    defer alloc.free(after_history);
+    try std.testing.expectEqual(@as(usize, 0), after_history.len);
+}
+
+test "line downloadMessageContent test mode guards" {
+    const alloc = std.testing.allocator;
+
+    // Empty token -> null
+    try std.testing.expect(LineChannel.downloadMessageContent(alloc, "", "m1", "image", null, null) == null);
+    // Unsafe message_id -> null
+    try std.testing.expect(LineChannel.downloadMessageContent(alloc, "tok", "../bad", "image", null, null) == null);
+    // Simulated download failure -> null
+    try std.testing.expect(LineChannel.downloadMessageContent(alloc, "tok", "fail_download_1", "image", null, null) == null);
+    // Valid image -> deterministic test path
+    const p = LineChannel.downloadMessageContent(alloc, "tok", "img99", "image", null, "/tmp/line_ws").?;
+    defer alloc.free(p);
+    try std.testing.expectEqualStrings("/tmp/line_ws/line_test_img99.jpg", p);
 }

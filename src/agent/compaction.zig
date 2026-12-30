@@ -71,6 +71,11 @@ pub fn tokenEstimate(history: []const OwnedMessage) u64 {
     var total_chars: u64 = 0;
     for (history) |*msg| {
         total_chars += msg.content.len;
+        if (msg.tool_calls) |tcs| {
+            for (tcs) |tc| {
+                total_chars += tc.name.len + tc.arguments.len;
+            }
+        }
     }
     return (total_chars + 3) / 4;
 }
@@ -292,6 +297,18 @@ fn buildCompactionTranscript(
         const source_content = redacted_content orelse msg.content;
         const content = if (source_content.len > 500) util.truncateUtf8(source_content, 500) else source_content;
         try buf.appendSlice(allocator, content);
+        if (msg.tool_calls) |tcs| {
+            if (tcs.len > 0) {
+                if (content.len > 0) try buf.append(allocator, ' ');
+                try buf.appendSlice(allocator, "[tool_calls:");
+                for (tcs, 0..) |tc, idx| {
+                    if (idx > 0) try buf.append(allocator, ',');
+                    try buf.append(allocator, ' ');
+                    try buf.appendSlice(allocator, tc.name);
+                }
+                try buf.append(allocator, ']');
+            }
+        }
         try buf.append(allocator, '\n');
 
         // Safety cap
@@ -364,6 +381,7 @@ fn summarizeSlice(
             if (tc.id.len > 0) allocator.free(tc.id);
             if (tc.name.len > 0) allocator.free(tc.name);
             if (tc.arguments.len > 0) allocator.free(tc.arguments);
+            if (tc.extra_content) |ec| allocator.free(ec);
         }
         if (summary_resp.tool_calls.len > 0) allocator.free(summary_resp.tool_calls);
         if (summary_resp.provider.len > 0) allocator.free(summary_resp.provider);

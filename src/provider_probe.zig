@@ -246,6 +246,7 @@ fn freeChatResponse(allocator: std.mem.Allocator, response: providers.ChatRespon
         if (tc.id.len > 0) allocator.free(tc.id);
         if (tc.name.len > 0) allocator.free(tc.name);
         if (tc.arguments.len > 0) allocator.free(tc.arguments);
+        if (tc.extra_content) |ec| allocator.free(ec);
     }
     if (response.tool_calls.len > 0) allocator.free(response.tool_calls);
     if (response.provider.len > 0) allocator.free(response.provider);

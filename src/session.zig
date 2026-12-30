@@ -2374,7 +2374,7 @@ const CaptureMessagesProvider = struct {
     chat_calls: usize = 0,
     user_count: usize = 0,
     user_lens: [4]usize = [_]usize{0} ** 4,
-    user_bufs: [4][128]u8 = undefined,
+    user_bufs: [4][512]u8 = undefined,
 
     const vtable = Provider.VTable{
         .chatWithSystem = chatWithSystem,
@@ -2443,7 +2443,7 @@ const LateInjectionProvider = struct {
     route_action: ?SessionManager.InboundRouteAction = null,
     user_count: usize = 0,
     user_lens: [4]usize = [_]usize{0} ** 4,
-    user_bufs: [4][128]u8 = undefined,
+    user_bufs: [4][512]u8 = undefined,
 
     const vtable = Provider.VTable{
         .chatWithSystem = chatWithSystem,
@@ -4473,7 +4473,7 @@ test "processMessageStreaming drains pending mid-turn injection into provider me
     // request as user history, not left stranded in the session buffer.
     try testing.expectEqual(@as(usize, 1), provider.chat_calls);
     try testing.expectEqual(@as(usize, 2), provider.user_count);
-    try testing.expectEqualStrings("initial", provider.userMessage(0));
+    try testing.expect(std.mem.endsWith(u8, provider.userMessage(0), "initial"));
     try testing.expectEqualStrings("mid turn", provider.userMessage(1));
     const session = try sm.getOrCreate(session_key);
     try testing.expect(!session.hasInjection());
@@ -4512,16 +4512,26 @@ test "processMessageStreaming drains late injection before completing turn" {
     try testing.expectEqual(SessionManager.InboundRouteAction.skip, provider.route_action.?);
     try testing.expectEqual(@as(usize, 2), provider.chat_calls);
     try testing.expectEqual(@as(usize, 2), provider.user_count);
-    try testing.expectEqualStrings("initial", provider.userMessage(0));
+    try testing.expect(std.mem.endsWith(u8, provider.userMessage(0), "initial"));
     try testing.expectEqualStrings("late message", provider.userMessage(1));
     try testing.expect(!session.hasInjection());
     try testing.expectEqual(@as(u64, 1), session.turn_count);
 }
 
-test "processMessage refreshes system prompt when conversation context is cleared" {
-    var mock = MockProvider{ .response = "ok" };
+test "processMessage keeps static system prompt and updates ephemeral conversation context per turn" {
+    var provider = CaptureMessagesProvider{};
     const cfg = testConfig();
-    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    var noop = observability.NoopObserver{};
+    var sm = SessionManager.init(
+        testing.allocator,
+        &cfg,
+        provider.provider(),
+        &.{},
+        null,
+        noop.observer(),
+        null,
+        null,
+    );
     defer sm.deinit();
 
     const sender_uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -4538,17 +4548,26 @@ test "processMessage refreshes system prompt when conversation context is cleare
 
     const session = try sm.getOrCreate("ctx:user");
     try testing.expect(session.agent.history.items.len > 0);
-    const sys1 = session.agent.history.items[0].content;
-    try testing.expect(std.mem.indexOf(u8, sys1, "## Conversation Context") != null);
-    try testing.expect(std.mem.indexOf(u8, sys1, sender_uuid) != null);
+    // Static history[0] must NOT embed per-turn Conversation Context (preserves prefix cache).
+    const sys1 = try testing.allocator.dupe(u8, session.agent.history.items[0].content);
+    defer testing.allocator.free(sys1);
+    try testing.expect(std.mem.indexOf(u8, sys1, "## Conversation Context") == null);
+    try testing.expect(std.mem.indexOf(u8, sys1, sender_uuid) == null);
+    // Outgoing turn 1 user message carries the ephemeral Conversation Context.
+    try testing.expectEqual(@as(usize, 1), provider.user_count);
+    try testing.expect(std.mem.indexOf(u8, provider.userMessage(0), "## Conversation Context") != null);
+    try testing.expect(std.mem.indexOf(u8, provider.userMessage(0), sender_uuid) != null);
 
     const resp2 = try sm.processMessage("ctx:user", "second", null);
     defer testing.allocator.free(resp2);
 
-    try testing.expect(session.agent.history.items.len > 0);
+    // Static history[0] stays byte-identical across turns.
     const sys2 = session.agent.history.items[0].content;
-    try testing.expect(std.mem.indexOf(u8, sys2, "## Conversation Context") == null);
-    try testing.expect(std.mem.indexOf(u8, sys2, sender_uuid) == null);
+    try testing.expectEqualStrings(sys1, sys2);
+    // Outgoing turn 2 user message does NOT carry the cleared Conversation Context.
+    try testing.expectEqual(@as(usize, 2), provider.user_count);
+    try testing.expect(std.mem.indexOf(u8, provider.userMessage(1), "## Conversation Context") == null);
+    try testing.expect(std.mem.indexOf(u8, provider.userMessage(1), sender_uuid) == null);
 }
 
 test "setTurnToolContext prefers delivery chat target over direct peer session id" {

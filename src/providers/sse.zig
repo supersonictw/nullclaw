@@ -15,18 +15,186 @@ const stream_stall_detection_args = [_][]const u8{
     "60",
 };
 
+/// Accumulates streamed native tool call deltas (indexed by tool call slot)
+/// across multiple SSE chunks for both OpenAI-compatible and Anthropic APIs.
+pub const ToolCallBuilder = struct {
+    explicit_index: ?usize = null,
+    id: std.ArrayListUnmanaged(u8) = .empty,
+    name: std.ArrayListUnmanaged(u8) = .empty,
+    arguments: std.ArrayListUnmanaged(u8) = .empty,
+    extra_content: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn deinit(self: *ToolCallBuilder, allocator: std.mem.Allocator) void {
+        self.id.deinit(allocator);
+        self.name.deinit(allocator);
+        self.arguments.deinit(allocator);
+        self.extra_content.deinit(allocator);
+    }
+};
+
+pub const ToolCallAccumulator = struct {
+    items: std.ArrayListUnmanaged(ToolCallBuilder) = .empty,
+
+    pub fn deinit(self: *ToolCallAccumulator, allocator: std.mem.Allocator) void {
+        for (self.items.items) |*b| b.deinit(allocator);
+        self.items.deinit(allocator);
+    }
+
+    fn resolveBuilder(
+        self: *ToolCallAccumulator,
+        allocator: std.mem.Allocator,
+        explicit_index: ?usize,
+        id_part: ?[]const u8,
+    ) !*ToolCallBuilder {
+        const has_id = id_part != null and id_part.?.len > 0;
+
+        // 1. Exact ID match always routes to that existing tool call.
+        if (has_id) {
+            for (self.items.items) |*b| {
+                if (b.id.items.len > 0 and std.mem.eql(u8, b.id.items, id_part.?)) {
+                    return b;
+                }
+            }
+        }
+
+        // 2. Match by explicit SSE `index`, unless that slot already belongs to
+        //    a different tool call ID (e.g. providers emitting parallel calls
+        //    without incrementing `index`).
+        if (explicit_index) |idx| {
+            for (self.items.items) |*b| {
+                if (b.explicit_index != null and b.explicit_index.? == idx) {
+                    if (has_id and b.id.items.len > 0 and !std.mem.eql(u8, b.id.items, id_part.?)) {
+                        break;
+                    }
+                    return b;
+                }
+            }
+        } else if (!has_id and self.items.items.len > 0) {
+            // Continuation delta with neither `index` nor `id` appends to the
+            // most recent builder.
+            return &self.items.items[self.items.items.len - 1];
+        }
+
+        // 3. Start a fresh tool call slot (handles providers like Gemini's
+        //    OpenAI-compatible SSE that omit `index` on parallel tool calls).
+        try self.items.append(allocator, .{ .explicit_index = explicit_index });
+        return &self.items.items[self.items.items.len - 1];
+    }
+
+    pub fn appendDelta(
+        self: *ToolCallAccumulator,
+        allocator: std.mem.Allocator,
+        index: usize,
+        id_part: ?[]const u8,
+        name_part: ?[]const u8,
+        args_part: ?[]const u8,
+    ) !void {
+        return self.appendDeltaWithMeta(allocator, index, id_part, name_part, args_part, null);
+    }
+
+    pub fn appendDeltaWithMeta(
+        self: *ToolCallAccumulator,
+        allocator: std.mem.Allocator,
+        explicit_index: ?usize,
+        id_part: ?[]const u8,
+        name_part: ?[]const u8,
+        args_part: ?[]const u8,
+        extra_content_json: ?[]const u8,
+    ) !void {
+        const b = try self.resolveBuilder(allocator, explicit_index, id_part);
+        if (id_part) |id| {
+            if (id.len > 0 and !std.mem.eql(u8, b.id.items, id)) {
+                try b.id.appendSlice(allocator, id);
+            }
+        }
+        if (name_part) |name| {
+            if (name.len > 0) try b.name.appendSlice(allocator, name);
+        }
+        if (args_part) |args| {
+            if (args.len > 0) try b.arguments.appendSlice(allocator, args);
+        }
+        if (extra_content_json) |ec| {
+            if (ec.len > 0 and b.extra_content.items.len == 0) {
+                try b.extra_content.appendSlice(allocator, ec);
+            }
+        }
+    }
+
+    pub fn count(self: *const ToolCallAccumulator) usize {
+        return self.items.items.len;
+    }
+
+    pub fn toOwnedToolCalls(self: *const ToolCallAccumulator, allocator: std.mem.Allocator) ![]const root.ToolCall {
+        if (self.items.items.len == 0) return &.{};
+
+        var out: std.ArrayListUnmanaged(root.ToolCall) = .empty;
+        errdefer {
+            for (out.items) |tc| {
+                allocator.free(tc.id);
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+                if (tc.extra_content) |ec| allocator.free(ec);
+            }
+            out.deinit(allocator);
+        }
+
+        for (self.items.items, 0..) |b, idx| {
+            if (b.name.items.len == 0) continue;
+            const id = if (b.id.items.len > 0)
+                try allocator.dupe(u8, b.id.items)
+            else
+                try std.fmt.allocPrint(allocator, "call_stream_{d}", .{idx});
+            errdefer allocator.free(id);
+
+            const name = try allocator.dupe(u8, b.name.items);
+            errdefer allocator.free(name);
+
+            const args = if (b.arguments.items.len > 0)
+                try allocator.dupe(u8, b.arguments.items)
+            else
+                try allocator.dupe(u8, "{}");
+            errdefer allocator.free(args);
+
+            const extra_content: ?[]const u8 = if (b.extra_content.items.len > 0)
+                try allocator.dupe(u8, b.extra_content.items)
+            else
+                null;
+            errdefer if (extra_content) |ec| allocator.free(ec);
+
+            try out.append(allocator, .{
+                .id = id,
+                .name = name,
+                .arguments = args,
+                .extra_content = extra_content,
+            });
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+};
+
 fn finalizeStreamResult(
     allocator: std.mem.Allocator,
     accumulated: []const u8,
     stream_usage: ?root.TokenUsage,
+    tc_acc: ?*const ToolCallAccumulator,
 ) !root.StreamChatResult {
     var content: ?[]const u8 = null;
     var reasoning_content: ?[]const u8 = null;
+    errdefer {
+        if (content) |c| allocator.free(c);
+        if (reasoning_content) |r| allocator.free(r);
+    }
+
     if (accumulated.len > 0) {
         const split = try root.splitThinkContent(allocator, accumulated);
         content = split.visible;
         reasoning_content = split.reasoning;
     }
+
+    const tool_calls: []const root.ToolCall = if (tc_acc) |acc|
+        try acc.toOwnedToolCalls(allocator)
+    else
+        &.{};
 
     var usage = stream_usage orelse root.TokenUsage{};
     if (usage.completion_tokens == 0) {
@@ -36,6 +204,7 @@ fn finalizeStreamResult(
     return .{
         .content = content,
         .reasoning_content = reasoning_content,
+        .tool_calls = tool_calls,
         .usage = usage,
         .model = "",
     };
@@ -176,13 +345,13 @@ fn appendDeltaContent(
     }
 }
 
-/// Parse a single SSE line in OpenAI streaming format.
-///
-/// Handles:
-/// - `data: [DONE]` → `.done`
-/// - `data: {JSON}` → extracts `choices[0].delta.content` → `.delta`
-/// - Empty lines, comments (`:`) → `.skip`
-pub fn parseSseLine(allocator: std.mem.Allocator, line: []const u8) !SseLineResult {
+/// Parse a single SSE line in OpenAI streaming format, optionally accumulating
+/// native streamed `delta.tool_calls` fragments into `tc_acc`.
+pub fn parseSseLineWithTools(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    tc_acc: ?*ToolCallAccumulator,
+) !SseLineResult {
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
 
     if (trimmed.len == 0) return .skip;
@@ -201,12 +370,22 @@ pub fn parseSseLine(allocator: std.mem.Allocator, line: []const u8) !SseLineResu
 
     if (std.mem.eql(u8, data, "[DONE]")) return .done;
 
-    const content = try extractDeltaContent(allocator, data) orelse {
+    const content = try extractDeltaContentAndTools(allocator, data, tc_acc) orelse {
         // No content delta — check for usage data (sent in the final chunk).
         if (extractStreamUsage(data)) |u| return .{ .usage = u };
         return .skip;
     };
     return .{ .delta = content };
+}
+
+/// Parse a single SSE line in OpenAI streaming format.
+///
+/// Handles:
+/// - `data: [DONE]` → `.done`
+/// - `data: {JSON}` → extracts `choices[0].delta.content` → `.delta`
+/// - Empty lines, comments (`:`) → `.skip`
+pub fn parseSseLine(allocator: std.mem.Allocator, line: []const u8) !SseLineResult {
+    return parseSseLineWithTools(allocator, line, null);
 }
 
 /// Extract `usage` object from an OpenAI-compatible streaming chunk.
@@ -272,6 +451,14 @@ fn extractStreamUsage(json_str: []const u8) ?root.TokenUsage {
 /// Extract visible streaming text or reasoning from an SSE JSON payload.
 /// Returns owned DeltaContent or null if no content found.
 pub fn extractDeltaContent(allocator: std.mem.Allocator, json_str: []const u8) !?DeltaContent {
+    return extractDeltaContentAndTools(allocator, json_str, null);
+}
+
+fn extractDeltaContentAndTools(
+    allocator: std.mem.Allocator,
+    json_str: []const u8,
+    tc_acc: ?*ToolCallAccumulator,
+) !?DeltaContent {
     if (verbose.isVerbose()) {
         // NOTE: No unit test for this log path; it depends on global verbose
         // logging state. Keep payload bytes out of logs because SSE chunks can
@@ -285,6 +472,7 @@ pub fn extractDeltaContent(allocator: std.mem.Allocator, json_str: []const u8) !
     };
     defer parsed.deinit();
 
+    if (parsed.value != .object) return null;
     const obj = parsed.value.object;
     const choices = obj.get("choices") orelse return null;
     if (choices != .array or choices.array.items.len == 0) return null;
@@ -294,6 +482,49 @@ pub fn extractDeltaContent(allocator: std.mem.Allocator, json_str: []const u8) !
 
     const delta = first.object.get("delta") orelse return null;
     if (delta != .object) return null;
+
+    // Accumulate any OpenAI-format streamed tool call deltas in the same chunk.
+    if (tc_acc) |acc| {
+        if (delta.object.get("tool_calls")) |tc_arr| {
+            if (tc_arr == .array) {
+                for (tc_arr.array.items) |tc_val| {
+                    if (tc_val != .object) continue;
+                    const tc_obj = tc_val.object;
+                    const explicit_idx: ?usize = if (tc_obj.get("index")) |iv|
+                        if (iv == .integer and iv.integer >= 0) @as(usize, @intCast(iv.integer)) else null
+                    else
+                        null;
+                    const id_part: ?[]const u8 = if (tc_obj.get("id")) |v|
+                        if (v == .string) v.string else null
+                    else
+                        null;
+
+                    var name_part: ?[]const u8 = null;
+                    var args_part: ?[]const u8 = null;
+                    if (tc_obj.get("function")) |fv| {
+                        if (fv == .object) {
+                            if (fv.object.get("name")) |nv| {
+                                if (nv == .string) name_part = nv.string;
+                            }
+                            if (fv.object.get("arguments")) |av| {
+                                if (av == .string) args_part = av.string;
+                            }
+                        }
+                    }
+
+                    var extra_content_json: ?[]u8 = null;
+                    defer if (extra_content_json) |ec| allocator.free(ec);
+                    if (tc_obj.get("extra_content")) |ec_val| {
+                        if (ec_val == .object) {
+                            extra_content_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(ec_val, .{})});
+                        }
+                    }
+
+                    try acc.appendDeltaWithMeta(allocator, explicit_idx, id_part, name_part, args_part, extra_content_json);
+                }
+            }
+        }
+    }
 
     // Check content first, but only if not empty
     if (delta.object.get("content")) |content| {
@@ -453,6 +684,9 @@ pub fn curlStream(
     var accumulated: std.ArrayListUnmanaged(u8) = .empty;
     defer accumulated.deinit(allocator);
 
+    var tc_acc: ToolCallAccumulator = .{};
+    defer tc_acc.deinit(allocator);
+
     var line_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer line_buf.deinit(allocator);
 
@@ -512,7 +746,7 @@ pub fn curlStream(
                 if (log_enabled) {
                     debug_log.info("parsing SSE line: len={d}", .{line_buf.items.len});
                 }
-                const result = parseSseLine(allocator, line_buf.items) catch {
+                const result = parseSseLineWithTools(allocator, line_buf.items, &tc_acc) catch {
                     line_buf.clearRetainingCapacity();
                     continue;
                 };
@@ -544,7 +778,7 @@ pub fn curlStream(
 
     // Parse a trailing line when the stream ends without a final '\n'.
     if (!saw_done and line_buf.items.len > 0) {
-        const trailing = parseSseLine(allocator, line_buf.items) catch null;
+        const trailing = parseSseLineWithTools(allocator, line_buf.items, &tc_acc) catch null;
         line_buf.clearRetainingCapacity();
         if (trailing) |result| {
             switch (result) {
@@ -568,16 +802,17 @@ pub fn curlStream(
         }
     }
 
+    const received_units = accumulated.items.len + tc_acc.count();
     if (log_enabled) {
         debug_log.info("waiting for curl process to exit...", .{});
     }
     const term = child.wait() catch |err| {
         log.err("curlStream child.wait failed: {}", .{err});
-        if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+        if (root.shouldRecoverPartialStream(received_units, saw_done)) {
             log.warn("curlStream proceeding despite wait failure after partial stream output", .{});
             try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, stream_usage);
+            return finalizeStreamResult(allocator, accumulated.items, stream_usage, &tc_acc);
         }
         return error.CurlWaitError;
     };
@@ -586,20 +821,20 @@ pub fn curlStream(
     }
     switch (term) {
         .exited => |code| if (code != 0) {
-            if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+            if (root.shouldRecoverPartialStream(received_units, saw_done)) {
                 log.warn("curlStream exit code {d} after partial stream output; returning accumulated output", .{code});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage);
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, &tc_acc);
             }
             return error.CurlFailed;
         },
         else => {
-            if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+            if (root.shouldRecoverPartialStream(received_units, saw_done)) {
                 log.warn("curlStream abnormal termination after partial stream output; returning accumulated output", .{});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage);
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, &tc_acc);
             }
             return error.CurlFailed;
         },
@@ -608,7 +843,7 @@ pub fn curlStream(
     // Signal stream completion only after curl exits successfully.
     try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, stream_usage);
+    return finalizeStreamResult(allocator, accumulated.items, stream_usage, &tc_acc);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -629,38 +864,50 @@ pub const AnthropicSseResult = union(enum) {
     skip: void,
 };
 
-/// Parse a single SSE line in Anthropic streaming format.
-///
-/// Anthropic SSE is stateful: `event:` lines set the context for subsequent `data:` lines.
-/// The caller must track `current_event` across calls.
-///
-/// - `event: X` → `.event` (caller remembers X)
-/// - `data: {JSON}` + current_event=="content_block_delta" → extracts `delta.text` → `.delta`
-/// - `data: {JSON}` + current_event=="message_delta" → extracts `usage.output_tokens` → `.usage`
-/// - `data: {JSON}` + current_event=="message_stop" → `.done`
-/// - Everything else → `.skip`
-pub fn parseAnthropicSseLine(allocator: std.mem.Allocator, line: []const u8, current_event: []const u8) !AnthropicSseResult {
+/// Parse a single SSE line in Anthropic streaming format, optionally
+/// accumulating native `tool_use` blocks (`content_block_start` +
+/// `input_json_delta`) into `tc_acc`.
+pub fn parseAnthropicSseLineWithTools(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    current_event: []const u8,
+    tc_acc: ?*ToolCallAccumulator,
+) !AnthropicSseResult {
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
 
     if (trimmed.len == 0) return .skip;
     if (trimmed[0] == ':') return .skip;
 
-    // Handle "event: TYPE" lines
-    const event_prefix = "event: ";
+    // Handle "event: TYPE" / "event:TYPE" lines
+    const event_prefix = "event:";
     if (std.mem.startsWith(u8, trimmed, event_prefix)) {
-        return .{ .event = trimmed[event_prefix.len..] };
+        const ev = if (trimmed.len > event_prefix.len and trimmed[event_prefix.len] == ' ')
+            trimmed[event_prefix.len + 1 ..]
+        else
+            trimmed[event_prefix.len..];
+        return .{ .event = ev };
     }
 
-    // Handle "data: {JSON}" lines
-    const data_prefix = "data: ";
+    // Handle "data: {JSON}" / "data:{JSON}" lines
+    const data_prefix = "data:";
     if (!std.mem.startsWith(u8, trimmed, data_prefix)) return .skip;
 
-    const data = trimmed[data_prefix.len..];
+    const data = if (trimmed.len > data_prefix.len and trimmed[data_prefix.len] == ' ')
+        trimmed[data_prefix.len + 1 ..]
+    else
+        trimmed[data_prefix.len..];
 
     if (std.mem.eql(u8, current_event, "message_stop")) return .done;
 
+    if (std.mem.eql(u8, current_event, "content_block_start")) {
+        if (tc_acc) |acc| {
+            try extractAnthropicToolUseStart(allocator, data, acc);
+        }
+        return .skip;
+    }
+
     if (std.mem.eql(u8, current_event, "content_block_delta")) {
-        const text = try extractAnthropicDelta(allocator, data) orelse return .skip;
+        const text = try extractAnthropicDeltaAndTools(allocator, data, tc_acc) orelse return .skip;
         return .{ .delta = text };
     }
 
@@ -672,19 +919,103 @@ pub fn parseAnthropicSseLine(allocator: std.mem.Allocator, line: []const u8, cur
     return .skip;
 }
 
-/// Extract `delta.text` from an Anthropic content_block_delta JSON payload.
-/// Returns owned slice or null if not a text_delta.
-pub fn extractAnthropicDelta(allocator: std.mem.Allocator, json_str: []const u8) !?[]const u8 {
+/// Parse a single SSE line in Anthropic streaming format.
+///
+/// Anthropic SSE is stateful: `event:` lines set the context for subsequent `data:` lines.
+/// The caller must track `current_event` across calls.
+///
+/// - `event: X` → `.event` (caller remembers X)
+/// - `data: {JSON}` + current_event=="content_block_delta" → extracts `delta.text` → `.delta`
+/// - `data: {JSON}` + current_event=="message_delta" → extracts `usage.output_tokens` → `.usage`
+/// - `data: {JSON}` + current_event=="message_stop" → `.done`
+/// - Everything else → `.skip`
+pub fn parseAnthropicSseLine(allocator: std.mem.Allocator, line: []const u8, current_event: []const u8) !AnthropicSseResult {
+    return parseAnthropicSseLineWithTools(allocator, line, current_event, null);
+}
+
+fn extractAnthropicToolUseStart(
+    allocator: std.mem.Allocator,
+    json_str: []const u8,
+    tc_acc: *ToolCallAccumulator,
+) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_str, .{}) catch
         return error.InvalidSseJson;
     defer parsed.deinit();
 
+    if (parsed.value != .object) return;
+    const obj = parsed.value.object;
+    const cb = obj.get("content_block") orelse return;
+    if (cb != .object) return;
+
+    const cb_type = cb.object.get("type") orelse return;
+    if (cb_type != .string or !std.mem.eql(u8, cb_type.string, "tool_use")) return;
+
+    const slot_idx: usize = if (obj.get("index")) |iv|
+        if (iv == .integer and iv.integer >= 0) @intCast(iv.integer) else tc_acc.count()
+    else
+        tc_acc.count();
+
+    const id_part: ?[]const u8 = if (cb.object.get("id")) |v|
+        if (v == .string) v.string else null
+    else
+        null;
+    const name_part: ?[]const u8 = if (cb.object.get("name")) |v|
+        if (v == .string) v.string else null
+    else
+        null;
+
+    // Some proxies send populated `input` directly inside content_block_start
+    // instead of streaming `input_json_delta` chunks.
+    var inline_input: ?[]u8 = null;
+    defer if (inline_input) |s| allocator.free(s);
+    if (cb.object.get("input")) |inp| {
+        if (inp == .object and inp.object.count() > 0) {
+            inline_input = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(inp, .{})});
+        }
+    }
+
+    try tc_acc.appendDelta(allocator, slot_idx, id_part, name_part, inline_input);
+}
+
+/// Extract `delta.text` from an Anthropic content_block_delta JSON payload.
+/// Returns owned slice or null if not a text_delta.
+pub fn extractAnthropicDelta(allocator: std.mem.Allocator, json_str: []const u8) !?[]const u8 {
+    return extractAnthropicDeltaAndTools(allocator, json_str, null);
+}
+
+fn extractAnthropicDeltaAndTools(
+    allocator: std.mem.Allocator,
+    json_str: []const u8,
+    tc_acc: ?*ToolCallAccumulator,
+) !?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_str, .{}) catch
+        return error.InvalidSseJson;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return null;
     const obj = parsed.value.object;
     const delta = obj.get("delta") orelse return null;
     if (delta != .object) return null;
 
     const dtype = delta.object.get("type") orelse return null;
-    if (dtype != .string or !std.mem.eql(u8, dtype.string, "text_delta")) return null;
+    if (dtype != .string) return null;
+
+    if (std.mem.eql(u8, dtype.string, "input_json_delta")) {
+        if (tc_acc) |acc| {
+            if (delta.object.get("partial_json")) |pj| {
+                if (pj == .string and pj.string.len > 0) {
+                    const slot_idx: usize = if (obj.get("index")) |iv|
+                        if (iv == .integer and iv.integer >= 0) @intCast(iv.integer) else 0
+                    else
+                        0;
+                    try acc.appendDelta(allocator, slot_idx, null, null, pj.string);
+                }
+            }
+        }
+        return null;
+    }
+
+    if (!std.mem.eql(u8, dtype.string, "text_delta")) return null;
 
     const text = delta.object.get("text") orelse return null;
     if (text != .string) return null;
@@ -808,6 +1139,9 @@ pub fn curlStreamAnthropic(
     var accumulated: std.ArrayListUnmanaged(u8) = .empty;
     defer accumulated.deinit(allocator);
 
+    var tc_acc: ToolCallAccumulator = .{};
+    defer tc_acc.deinit(allocator);
+
     var line_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer line_buf.deinit(allocator);
 
@@ -824,7 +1158,7 @@ pub fn curlStreamAnthropic(
 
         for (read_buf[0..n]) |byte| {
             if (byte == '\n') {
-                const result = parseAnthropicSseLine(allocator, line_buf.items, current_event) catch {
+                const result = parseAnthropicSseLineWithTools(allocator, line_buf.items, current_event, &tc_acc) catch {
                     line_buf.clearRetainingCapacity();
                     continue;
                 };
@@ -863,37 +1197,38 @@ pub fn curlStreamAnthropic(
         if (n == 0) break;
     }
 
+    const received_units = accumulated.items.len + tc_acc.count();
     const term = child.wait() catch |err| {
         log.err("curlStreamAnthropic child.wait failed: {}", .{err});
-        if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+        if (root.shouldRecoverPartialStream(received_units, saw_done)) {
             log.warn("curlStreamAnthropic proceeding despite wait failure after partial stream output", .{});
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage);
+            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, &tc_acc);
         }
         return error.CurlWaitError;
     };
     switch (term) {
         .exited => |code| if (code != 0) {
-            if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+            if (root.shouldRecoverPartialStream(received_units, saw_done)) {
                 log.warn("curlStreamAnthropic exit code {d} after partial stream output; returning accumulated output", .{code});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage);
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, &tc_acc);
             }
             return error.CurlFailed;
         },
         else => {
-            if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
+            if (root.shouldRecoverPartialStream(received_units, saw_done)) {
                 log.warn("curlStreamAnthropic abnormal termination after partial stream output; returning accumulated output", .{});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage);
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, &tc_acc);
             }
             return error.CurlFailed;
         },
     }
 
-    try validateAnthropicStreamOutcome(accumulated.items.len, saw_done);
+    try validateAnthropicStreamOutcome(received_units, saw_done);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage);
+    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, &tc_acc);
 }
 
 fn validateAnthropicStreamOutcome(accumulated_len: usize, saw_done: bool) !void {
@@ -1212,6 +1547,7 @@ test "finalizeStreamResult separates think blocks into reasoning content" {
         std.testing.allocator,
         "<think>private trace</think>Visible answer",
         .{ .completion_tokens = 4, .total_tokens = 4 },
+        null,
     );
     defer {
         if (result.content) |content| std.testing.allocator.free(content);
@@ -1265,4 +1601,134 @@ test "extractStreamUsage returns null for null usage field" {
         \\{"id":"chatcmpl-abc","choices":[{"delta":{"content":"Hi"}}],"usage":null}
     ;
     try std.testing.expect(extractStreamUsage(json) == null);
+}
+
+test "parseSseLineWithTools accumulates fragmented and parallel OpenAI tool_calls" {
+    const allocator = std.testing.allocator;
+    var acc: ToolCallAccumulator = .{};
+    defer acc.deinit(allocator);
+
+    const lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]}}]}",
+        "data: [DONE]",
+    };
+
+    var saw_done = false;
+    for (lines) |line| {
+        const res = try parseSseLineWithTools(allocator, line, &acc);
+        if (res == .done) saw_done = true;
+    }
+    try std.testing.expect(saw_done);
+
+    const tcs = try acc.toOwnedToolCalls(allocator);
+    defer {
+        for (tcs) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(tcs);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), tcs.len);
+    try std.testing.expectEqualStrings("call_1", tcs[0].id);
+    try std.testing.expectEqualStrings("file_read", tcs[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", tcs[0].arguments);
+    try std.testing.expectEqualStrings("call_2", tcs[1].id);
+    try std.testing.expectEqualStrings("shell", tcs[1].name);
+    try std.testing.expectEqualStrings("{\"command\":\"pwd\"}", tcs[1].arguments);
+}
+
+test "parseAnthropicSseLineWithTools accumulates tool_use and input_json_delta blocks" {
+    const allocator = std.testing.allocator;
+    var acc: ToolCallAccumulator = .{};
+    defer acc.deinit(allocator);
+
+    const lines = [_][]const u8{
+        "event: content_block_start",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"file_read\",\"input\":{}}}",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}",
+        "event: content_block_delta",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"b.txt\\\"}\"}}",
+        "event: content_block_start",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"get_time\",\"input\":{}}}",
+        "event: message_stop",
+        "data: {\"type\":\"message_stop\"}",
+    };
+
+    var current_event: []const u8 = "";
+    var saw_done = false;
+    for (lines) |line| {
+        const res = try parseAnthropicSseLineWithTools(allocator, line, current_event, &acc);
+        switch (res) {
+            .event => |ev| current_event = ev,
+            .done => saw_done = true,
+            .delta => |text| allocator.free(text),
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_done);
+
+    const tcs = try acc.toOwnedToolCalls(allocator);
+    defer {
+        for (tcs) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(tcs);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), tcs.len);
+    try std.testing.expectEqualStrings("toolu_1", tcs[0].id);
+    try std.testing.expectEqualStrings("file_read", tcs[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", tcs[0].arguments);
+    try std.testing.expectEqualStrings("toolu_2", tcs[1].id);
+    try std.testing.expectEqualStrings("get_time", tcs[1].name);
+    try std.testing.expectEqualStrings("{}", tcs[1].arguments);
+}
+
+test "parseSseLineWithTools handles parallel OpenAI tool_calls without index and preserves extra_content" {
+    // Regression: Gemini's OpenAI-compatible SSE emits parallel tool_calls in
+    // separate chunks without an `index` field and attaches `extra_content`
+    // (such as `google.thought_signature`) that must round-trip on the next call.
+    const allocator = std.testing.allocator;
+    var acc: ToolCallAccumulator = .{};
+    defer acc.deinit(allocator);
+
+    const lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"extra_content\":{\"google\":{\"thought_signature\":\"sig_1\"}},\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\",\"name\":\"file_read\"},\"id\":\"call_gem_1\",\"type\":\"function\"}]},\"index\":0}]}",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\",\"name\":\"file_read\"},\"id\":\"call_gem_2\",\"type\":\"function\"}]},\"index\":0}]}",
+        "data: [DONE]",
+    };
+
+    for (lines) |line| {
+        _ = try parseSseLineWithTools(allocator, line, &acc);
+    }
+
+    const tcs = try acc.toOwnedToolCalls(allocator);
+    defer {
+        for (tcs) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+            if (tc.extra_content) |ec| allocator.free(ec);
+        }
+        allocator.free(tcs);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), tcs.len);
+    try std.testing.expectEqualStrings("call_gem_1", tcs[0].id);
+    try std.testing.expectEqualStrings("file_read", tcs[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", tcs[0].arguments);
+    try std.testing.expect(tcs[0].extra_content != null);
+    try std.testing.expect(std.mem.indexOf(u8, tcs[0].extra_content.?, "sig_1") != null);
+
+    try std.testing.expectEqualStrings("call_gem_2", tcs[1].id);
+    try std.testing.expectEqualStrings("file_read", tcs[1].name);
+    try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", tcs[1].arguments);
+    try std.testing.expect(tcs[1].extra_content == null);
 }

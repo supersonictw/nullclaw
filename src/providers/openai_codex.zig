@@ -279,7 +279,32 @@ fn buildCodexBody(
             try root.appendJsonString(&buf, allocator, msg.content);
             try buf.append(allocator, '}');
         } else if (msg.role == .assistant) {
-            try buf.appendSlice(allocator, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":");
+            const has_tool_calls = if (msg.tool_calls) |tcs| tcs.len > 0 else false;
+            var wrote_item = false;
+            if (!has_tool_calls or msg.content.len > 0) {
+                try buf.appendSlice(allocator, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":");
+                try root.appendJsonString(&buf, allocator, msg.content);
+                try buf.append(allocator, '}');
+                wrote_item = true;
+            }
+            if (msg.tool_calls) |tcs| {
+                for (tcs) |tc| {
+                    if (wrote_item) try buf.append(allocator, ',');
+                    wrote_item = true;
+                    try buf.appendSlice(allocator, "{\"type\":\"function_call\",\"call_id\":");
+                    try root.appendJsonString(&buf, allocator, tc.id);
+                    try buf.appendSlice(allocator, ",\"name\":");
+                    try root.appendJsonString(&buf, allocator, tc.name);
+                    try buf.appendSlice(allocator, ",\"arguments\":");
+                    const args = if (std.mem.trim(u8, tc.arguments, " \t\r\n").len > 0) tc.arguments else "{}";
+                    try root.appendJsonString(&buf, allocator, args);
+                    try buf.append(allocator, '}');
+                }
+            }
+        } else if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"type\":\"function_call_output\",\"call_id\":");
+            try root.appendJsonString(&buf, allocator, msg.tool_call_id orelse "unknown");
+            try buf.appendSlice(allocator, ",\"output\":");
             try root.appendJsonString(&buf, allocator, msg.content);
             try buf.append(allocator, '}');
         }

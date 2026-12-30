@@ -512,6 +512,26 @@ fn buildChatRequestBody(
             }
             if (has_images) try buf.append(allocator, ']');
         }
+        if (msg.tool_calls) |tcs| {
+            if (tcs.len > 0) {
+                try buf.appendSlice(allocator, ",\"tool_calls\":[");
+                for (tcs, 0..) |tc, idx| {
+                    if (idx > 0) try buf.append(allocator, ',');
+                    try buf.appendSlice(allocator, "{\"id\":");
+                    try root.appendJsonString(&buf, allocator, tc.id);
+                    try buf.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+                    try root.appendJsonString(&buf, allocator, tc.name);
+                    try buf.appendSlice(allocator, ",\"arguments\":");
+                    try root.appendJsonObjectOrEmpty(&buf, allocator, tc.arguments);
+                    try buf.appendSlice(allocator, "}}");
+                }
+                try buf.append(allocator, ']');
+            }
+        }
+        if (msg.tool_call_id) |tc_id| {
+            try buf.appendSlice(allocator, ",\"tool_call_id\":");
+            try root.appendJsonString(&buf, allocator, tc_id);
+        }
         try buf.append(allocator, '}');
     }
 

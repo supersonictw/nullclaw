@@ -435,6 +435,54 @@ pub fn serializeMessageContent(buf: *std.ArrayListUnmanaged(u8), allocator: std.
     }
 }
 
+/// Append `raw_json` if it parses as a valid JSON object; otherwise append `{}`.
+/// Used by providers (Anthropic, Gemini, Vertex, Ollama) that require tool call
+/// arguments to be serialized as an inline JSON object rather than a string.
+pub fn appendJsonObjectOrEmpty(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, raw_json: []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw_json, " \t\r\n");
+    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                try buf.appendSlice(allocator, trimmed);
+                return;
+            }
+        } else |_| {}
+    }
+    try buf.appendSlice(allocator, "{}");
+}
+
+/// Serialize OpenAI-format `tool_calls` array onto an assistant message object.
+/// Format: ,"tool_calls":[{"id":"...","type":"function","function":{"name":"...","arguments":"..."}}]
+pub fn serializeOpenAiToolCalls(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    tool_calls: []const root.ToolCall,
+) !void {
+    if (tool_calls.len == 0) return;
+    try buf.appendSlice(allocator, ",\"tool_calls\":[");
+    for (tool_calls, 0..) |tc, idx| {
+        if (idx > 0) try buf.append(allocator, ',');
+        try buf.appendSlice(allocator, "{\"id\":");
+        try json_util.appendJsonString(buf, allocator, tc.id);
+        try buf.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+        try json_util.appendJsonString(buf, allocator, tc.name);
+        try buf.appendSlice(allocator, ",\"arguments\":");
+        const args = if (std.mem.trim(u8, tc.arguments, " \t\r\n").len > 0) tc.arguments else "{}";
+        try json_util.appendJsonString(buf, allocator, args);
+        try buf.append(allocator, '}');
+        if (tc.extra_content) |ec| {
+            const trimmed_ec = std.mem.trim(u8, ec, " \t\r\n");
+            if (trimmed_ec.len > 0) {
+                try buf.appendSlice(allocator, ",\"extra_content\":");
+                try buf.appendSlice(allocator, trimmed_ec);
+            }
+        }
+        try buf.append(allocator, '}');
+    }
+    try buf.append(allocator, ']');
+}
+
 /// Serialize tool definitions into an OpenAI-format JSON array, appending directly into `buf`.
 /// Format: [{"type":"function","function":{"name":"...","description":"...","parameters":{...}}}]
 pub fn convertToolsOpenAI(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, tools: []const ToolSpec) !void {

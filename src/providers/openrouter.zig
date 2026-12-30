@@ -259,6 +259,10 @@ pub const OpenRouterProvider = struct {
             try buf.appendSlice(allocator, "\",\"content\":");
             try root.serializeMessageContent(&buf, allocator, msg);
 
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(&buf, allocator, tcs);
+            }
+
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":\"");
                 try buf.appendSlice(allocator, tc_id);
@@ -488,6 +492,9 @@ pub const OpenRouterProvider = struct {
             try buf.appendSlice(allocator, msg.role.toSlice());
             try buf.appendSlice(allocator, "\",\"content\":");
             try root.serializeMessageContent(&buf, allocator, msg);
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(&buf, allocator, tcs);
+            }
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
@@ -534,6 +541,9 @@ pub const OpenRouterProvider = struct {
             try buf.appendSlice(allocator, msg.role.toSlice());
             try buf.appendSlice(allocator, "\",\"content\":");
             try root.serializeMessageContent(&buf, allocator, msg);
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(&buf, allocator, tcs);
+            }
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);

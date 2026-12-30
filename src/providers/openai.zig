@@ -382,6 +382,9 @@ pub const OpenAiProvider = struct {
             try buf.appendSlice(allocator, msg.role.toSlice());
             try buf.appendSlice(allocator, "\",\"content\":");
             try root.serializeMessageContent(&buf, allocator, msg);
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(&buf, allocator, tcs);
+            }
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
@@ -428,6 +431,9 @@ pub const OpenAiProvider = struct {
             try buf.appendSlice(allocator, msg.role.toSlice());
             try buf.appendSlice(allocator, "\",\"content\":");
             try root.serializeMessageContent(&buf, allocator, msg);
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(&buf, allocator, tcs);
+            }
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
@@ -887,4 +893,41 @@ test "reasoning_effort medium omits temperature" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_effort\":\"medium\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"max_completion_tokens\":50") != null);
+}
+
+test "buildChatRequestBody serializes assistant tool_calls and tool responses natively" {
+    const allocator = std.testing.allocator;
+    const tcs = [_]root.ToolCall{
+        .{ .id = "call_abc", .name = "shell", .arguments = "{\"command\":\"date\"}" },
+    };
+    const msgs = [_]root.ChatMessage{
+        root.ChatMessage.user("what time is it?"),
+        .{ .role = .assistant, .content = "", .tool_calls = &tcs },
+        .{ .role = .tool, .content = "2026-12-30", .name = "shell", .tool_call_id = "call_abc" },
+    };
+    const req = root.ChatRequest{
+        .messages = &msgs,
+        .model = "gpt-4o",
+        .temperature = 0.2,
+    };
+    const body = try OpenAiProvider.buildChatRequestBody(allocator, req, "gpt-4o", 0.2, null);
+    defer allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), messages.len);
+
+    const assistant_msg = messages[1].object;
+    try std.testing.expectEqualStrings("assistant", assistant_msg.get("role").?.string);
+    const serialized_tcs = assistant_msg.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), serialized_tcs.len);
+    try std.testing.expectEqualStrings("call_abc", serialized_tcs[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("shell", serialized_tcs[0].object.get("function").?.object.get("name").?.string);
+
+    const tool_msg = messages[2].object;
+    try std.testing.expectEqualStrings("tool", tool_msg.get("role").?.string);
+    try std.testing.expectEqualStrings("call_abc", tool_msg.get("tool_call_id").?.string);
+    try std.testing.expectEqualStrings("2026-12-30", tool_msg.get("content").?.string);
 }

@@ -785,23 +785,61 @@ fn buildChatRequestBody(
 
     try buf.appendSlice(allocator, "{\"contents\":[");
     var count: usize = 0;
-
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
+    var idx: usize = 0;
+    while (idx < request.messages.len) {
+        const msg = request.messages[idx];
+        if (msg.role == .system) {
+            idx += 1;
+            continue;
+        }
         if (count > 0) try buf.append(allocator, ',');
         count += 1;
 
+        if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"role\":\"user\",\"parts\":[");
+            var first_part = true;
+            while (idx < request.messages.len and request.messages[idx].role == .tool) : (idx += 1) {
+                const tmsg = request.messages[idx];
+                if (!first_part) try buf.append(allocator, ',');
+                first_part = false;
+                try buf.appendSlice(allocator, "{\"functionResponse\":{\"name\":");
+                try root.appendJsonString(&buf, allocator, tmsg.name orelse "tool");
+                try buf.appendSlice(allocator, ",\"response\":{\"result\":");
+                try root.appendJsonString(&buf, allocator, tmsg.content);
+                try buf.appendSlice(allocator, "}}}");
+            }
+            try buf.appendSlice(allocator, "]}");
+            continue;
+        }
+
         const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
+            .user => "user",
             .assistant => "model",
-            .system => unreachable,
+            .system, .tool => unreachable,
         };
 
         try buf.appendSlice(allocator, "{\"role\":\"");
         try buf.appendSlice(allocator, role_str);
         try buf.appendSlice(allocator, "\",\"parts\":[");
 
-        if (msg.content_parts) |parts| {
+        if (msg.role == .assistant and msg.tool_calls != null and msg.tool_calls.?.len > 0) {
+            var first_part = true;
+            if (msg.content.len > 0) {
+                try buf.appendSlice(allocator, "{\"text\":");
+                try root.appendJsonString(&buf, allocator, msg.content);
+                try buf.append(allocator, '}');
+                first_part = false;
+            }
+            for (msg.tool_calls.?) |tc| {
+                if (!first_part) try buf.append(allocator, ',');
+                first_part = false;
+                try buf.appendSlice(allocator, "{\"functionCall\":{\"name\":");
+                try root.appendJsonString(&buf, allocator, tc.name);
+                try buf.appendSlice(allocator, ",\"args\":");
+                try root.appendJsonObjectOrEmpty(&buf, allocator, tc.arguments);
+                try buf.appendSlice(allocator, "}}");
+            }
+        } else if (msg.content_parts) |parts| {
             for (parts, 0..) |part, j| {
                 if (j > 0) try buf.append(allocator, ',');
                 switch (part) {
@@ -836,6 +874,7 @@ fn buildChatRequestBody(
         }
 
         try buf.appendSlice(allocator, "]}");
+        idx += 1;
     }
 
     try buf.append(allocator, ']');

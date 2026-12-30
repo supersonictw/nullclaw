@@ -68,6 +68,8 @@ pub const stripThinkBlocks = helpers.stripThinkBlocks;
 pub const extractReasoningTextFromDetails = helpers.extractReasoningTextFromDetails;
 pub const normalizeOpenAiReasoningEffort = helpers.normalizeOpenAiReasoningEffort;
 pub const appendOpenAiBodyExtraParams = helpers.appendOpenAiBodyExtraParams;
+pub const serializeOpenAiToolCalls = helpers.serializeOpenAiToolCalls;
+pub const appendJsonObjectOrEmpty = helpers.appendJsonObjectOrEmpty;
 
 // Direct re-exports from utility modules
 pub const appendJsonString = json_util.appendJsonString;
@@ -160,6 +162,8 @@ pub const ChatMessage = struct {
     name: ?[]const u8 = null,
     /// Tool call ID this message responds to.
     tool_call_id: ?[]const u8 = null,
+    /// Optional structured tool calls requested by an assistant message.
+    tool_calls: ?[]const ToolCall = null,
     /// Optional multimodal content parts (images, etc.). When set, providers
     /// serialize these instead of the plain `content` field.
     content_parts: ?[]const ContentPart = null,
@@ -186,6 +190,9 @@ pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
     arguments: []const u8,
+    /// Optional provider-specific raw JSON metadata attached to a tool call
+    /// (for example, Gemini's `extra_content` with `google.thought_signature`).
+    extra_content: ?[]const u8 = null,
 };
 
 /// Token usage stats from a provider response.
@@ -225,6 +232,7 @@ pub const ChatResponse = struct {
             allocator.free(tc.id);
             allocator.free(tc.name);
             allocator.free(tc.arguments);
+            if (tc.extra_content) |ec| allocator.free(ec);
         }
         allocator.free(self.tool_calls);
         self.content = null;
@@ -272,6 +280,7 @@ pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: StreamChunk) void;
 pub const StreamChatResult = struct {
     content: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    tool_calls: []const ToolCall = &.{},
     usage: TokenUsage = .{},
     model: []const u8 = "",
 };
@@ -285,6 +294,7 @@ pub fn freeStreamUnusedChatResponseFields(allocator: std.mem.Allocator, response
         if (tc.id.len > 0) allocator.free(tc.id);
         if (tc.name.len > 0) allocator.free(tc.name);
         if (tc.arguments.len > 0) allocator.free(tc.arguments);
+        if (tc.extra_content) |ec| allocator.free(ec);
     }
     if (response.tool_calls.len > 0) allocator.free(response.tool_calls);
     if (response.provider.len > 0) allocator.free(response.provider);
@@ -304,6 +314,8 @@ pub fn emitChatResponseAsStream(
 ) StreamChatResult {
     const reasoning_content = response.reasoning_content;
     response.reasoning_content = null;
+    const tool_calls = response.tool_calls;
+    response.tool_calls = &.{};
     if (response.content) |content| {
         if (content.len > 0) {
             callback(callback_ctx, StreamChunk.textDelta(content));
@@ -314,6 +326,7 @@ pub fn emitChatResponseAsStream(
     return .{
         .content = response.content,
         .reasoning_content = reasoning_content,
+        .tool_calls = tool_calls,
         .usage = response.usage,
         .model = response.model,
     };
@@ -893,10 +906,21 @@ test "emitChatResponseAsStream frees unused chat response fields" {
     defer if (result.content) |content| allocator.free(content);
     defer if (result.reasoning_content) |reasoning| allocator.free(reasoning);
     defer if (result.model.len > 0) allocator.free(result.model);
+    defer {
+        for (result.tool_calls) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        if (result.tool_calls.len > 0) allocator.free(result.tool_calls);
+    }
 
     try std.testing.expectEqual(@as(usize, 1), ctx.text_count);
     try std.testing.expect(ctx.saw_final);
     try std.testing.expectEqual(@as(usize, 0), response.tool_calls.len);
+    try std.testing.expectEqual(@as(usize, 1), result.tool_calls.len);
+    try std.testing.expectEqualStrings("tool-1", result.tool_calls[0].id);
+    try std.testing.expectEqualStrings("read_file", result.tool_calls[0].name);
     try std.testing.expectEqualStrings("", response.provider);
     try std.testing.expect(response.reasoning_content == null);
     try std.testing.expectEqualStrings("hello", result.content.?);

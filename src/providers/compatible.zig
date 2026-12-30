@@ -471,12 +471,34 @@ pub const OpenAiCompatibleProvider = struct {
             first = false;
 
             switch (msg.role) {
-                .user, .assistant => {
-                    try buf.appendSlice(allocator, "{\"type\":\"message\",\"role\":\"");
-                    try buf.appendSlice(allocator, msg.role.toSlice());
-                    try buf.appendSlice(allocator, "\",\"content\":");
+                .user => {
+                    try buf.appendSlice(allocator, "{\"type\":\"message\",\"role\":\"user\",\"content\":");
                     try appendResponsesMessageContent(buf, allocator, msg);
                     try buf.append(allocator, '}');
+                },
+                .assistant => {
+                    const has_tool_calls = if (msg.tool_calls) |tcs| tcs.len > 0 else false;
+                    var wrote_item = false;
+                    if (!has_tool_calls or msg.content.len > 0 or msg.content_parts != null) {
+                        try buf.appendSlice(allocator, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":");
+                        try appendResponsesMessageContent(buf, allocator, msg);
+                        try buf.append(allocator, '}');
+                        wrote_item = true;
+                    }
+                    if (msg.tool_calls) |tcs| {
+                        for (tcs) |tc| {
+                            if (wrote_item) try buf.append(allocator, ',');
+                            wrote_item = true;
+                            try buf.appendSlice(allocator, "{\"type\":\"function_call\",\"call_id\":");
+                            try root.appendJsonString(buf, allocator, tc.id);
+                            try buf.appendSlice(allocator, ",\"name\":");
+                            try root.appendJsonString(buf, allocator, tc.name);
+                            try buf.appendSlice(allocator, ",\"arguments\":");
+                            const args = if (std.mem.trim(u8, tc.arguments, " \t\r\n").len > 0) tc.arguments else "{}";
+                            try root.appendJsonString(buf, allocator, args);
+                            try buf.append(allocator, '}');
+                        }
+                    }
                 },
                 .tool => {
                     try buf.appendSlice(allocator, "{\"type\":\"function_call_output\",\"call_id\":");
@@ -1046,6 +1068,7 @@ pub const OpenAiCompatibleProvider = struct {
                         if (tc.id.len > 0) allocator.free(tc.id);
                         if (tc.name.len > 0) allocator.free(tc.name);
                         if (tc.arguments.len > 0) allocator.free(tc.arguments);
+                        if (tc.extra_content) |ec| allocator.free(ec);
                     }
                     tool_calls_list.deinit(allocator);
                 }
@@ -1057,17 +1080,31 @@ pub const OpenAiCompatibleProvider = struct {
                     for (tc_arr.array.items) |tc| {
                         const tc_obj = tc.object;
                         const id = if (tc_obj.get("id")) |i| (if (i == .string) try allocator.dupe(u8, i.string) else try allocator.dupe(u8, "unknown")) else try allocator.dupe(u8, "unknown");
+                        errdefer allocator.free(id);
 
                         if (tc_obj.get("function")) |func| {
                             const func_obj = func.object;
                             const name = if (func_obj.get("name")) |n| (if (n == .string) try allocator.dupe(u8, n.string) else try allocator.dupe(u8, "")) else try allocator.dupe(u8, "");
+                            errdefer allocator.free(name);
                             const arguments = if (func_obj.get("arguments")) |a| (if (a == .string) try allocator.dupe(u8, a.string) else try allocator.dupe(u8, "{}")) else try allocator.dupe(u8, "{}");
+                            errdefer allocator.free(arguments);
+                            const extra_content: ?[]const u8 = if (tc_obj.get("extra_content")) |ec_val|
+                                if (ec_val == .object)
+                                    try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(ec_val, .{})})
+                                else
+                                    null
+                            else
+                                null;
+                            errdefer if (extra_content) |ec| allocator.free(ec);
 
                             try tool_calls_list.append(allocator, .{
                                 .id = id,
                                 .name = name,
                                 .arguments = arguments,
+                                .extra_content = extra_content,
                             });
+                        } else {
+                            allocator.free(id);
                         }
                     }
                 };
@@ -1106,6 +1143,7 @@ pub const OpenAiCompatibleProvider = struct {
                         if (tc.id.len > 0) allocator.free(tc.id);
                         if (tc.name.len > 0) allocator.free(tc.name);
                         if (tc.arguments.len > 0) allocator.free(tc.arguments);
+                        if (tc.extra_content) |ec| allocator.free(ec);
                     }
                     if (owned_tool_calls.len > 0) allocator.free(owned_tool_calls);
                 }
@@ -1550,6 +1588,9 @@ fn serializeMessagesInto(
             try buf.appendSlice(allocator, msg.role.toSlice());
             try buf.appendSlice(allocator, "\",\"content\":");
             try serializeMessageContent(buf, allocator, msg);
+            if (msg.tool_calls) |tcs| {
+                try root.serializeOpenAiToolCalls(buf, allocator, tcs);
+            }
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(buf, allocator, tc_id);
@@ -1605,6 +1646,9 @@ fn serializeMessagesInto(
             try serializeMessageContent(buf, allocator, msg);
         }
 
+        if (msg.tool_calls) |tcs| {
+            try root.serializeOpenAiToolCalls(buf, allocator, tcs);
+        }
         if (msg.tool_call_id) |tc_id| {
             try buf.appendSlice(allocator, ",\"tool_call_id\":");
             try root.appendJsonString(buf, allocator, tc_id);

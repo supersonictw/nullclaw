@@ -1140,20 +1140,60 @@ fn buildChatRequestBody(
 
     try buf.appendSlice(allocator, "{\"contents\":[");
     var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
+    var idx: usize = 0;
+    while (idx < request.messages.len) {
+        const msg = request.messages[idx];
+        if (msg.role == .system) {
+            idx += 1;
+            continue;
+        }
         if (count > 0) try buf.append(allocator, ',');
         count += 1;
+
+        if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"role\":\"user\",\"parts\":[");
+            var first_part = true;
+            while (idx < request.messages.len and request.messages[idx].role == .tool) : (idx += 1) {
+                const tmsg = request.messages[idx];
+                if (!first_part) try buf.append(allocator, ',');
+                first_part = false;
+                try buf.appendSlice(allocator, "{\"functionResponse\":{\"name\":");
+                try root.appendJsonString(&buf, allocator, tmsg.name orelse "tool");
+                try buf.appendSlice(allocator, ",\"response\":{\"result\":");
+                try root.appendJsonString(&buf, allocator, tmsg.content);
+                try buf.appendSlice(allocator, "}}}");
+            }
+            try buf.appendSlice(allocator, "]}");
+            continue;
+        }
+
         // Gemini uses "user" and "model" (not "assistant")
         const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
+            .user => "user",
             .assistant => "model",
-            .system => unreachable,
+            .system, .tool => unreachable,
         };
         try buf.appendSlice(allocator, "{\"role\":\"");
         try buf.appendSlice(allocator, role_str);
         try buf.appendSlice(allocator, "\",\"parts\":[");
-        if (msg.content_parts) |parts| {
+        if (msg.role == .assistant and msg.tool_calls != null and msg.tool_calls.?.len > 0) {
+            var first_part = true;
+            if (msg.content.len > 0) {
+                try buf.appendSlice(allocator, "{\"text\":");
+                try root.appendJsonString(&buf, allocator, msg.content);
+                try buf.append(allocator, '}');
+                first_part = false;
+            }
+            for (msg.tool_calls.?) |tc| {
+                if (!first_part) try buf.append(allocator, ',');
+                first_part = false;
+                try buf.appendSlice(allocator, "{\"functionCall\":{\"name\":");
+                try root.appendJsonString(&buf, allocator, tc.name);
+                try buf.appendSlice(allocator, ",\"args\":");
+                try root.appendJsonObjectOrEmpty(&buf, allocator, tc.arguments);
+                try buf.appendSlice(allocator, "}}");
+            }
+        } else if (msg.content_parts) |parts| {
             for (parts, 0..) |part, j| {
                 if (j > 0) try buf.append(allocator, ',');
                 switch (part) {
@@ -1188,6 +1228,7 @@ fn buildChatRequestBody(
             try buf.append(allocator, '}');
         }
         try buf.appendSlice(allocator, "]}");
+        idx += 1;
     }
     try buf.append(allocator, ']');
 
@@ -2006,4 +2047,37 @@ test "writeCredentialsJson escapes token strings" {
     const obj = parsed.value.object;
     try std.testing.expectEqualStrings(access_token, obj.get("access_token").?.string);
     try std.testing.expectEqualStrings(refresh_token, obj.get("refresh_token").?.string);
+}
+
+test "buildChatRequestBody serializes model functionCall and merged user functionResponse parts" {
+    const allocator = std.testing.allocator;
+    const tcs = [_]root.ToolCall{
+        .{ .id = "call_g1", .name = "shell", .arguments = "{\"command\":\"pwd\"}" },
+    };
+    const msgs = [_]root.ChatMessage{
+        root.ChatMessage.user("where am I?"),
+        .{ .role = .assistant, .content = "", .tool_calls = &tcs },
+        .{ .role = .tool, .content = "/workspace", .name = "shell", .tool_call_id = "call_g1" },
+    };
+    const req = root.ChatRequest{ .messages = &msgs };
+    const body = try buildChatRequestBody(allocator, req, "gemini-2.5-pro", 0.3);
+    defer allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+
+    const contents = parsed.value.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), contents.len);
+
+    const model_turn = contents[1].object;
+    try std.testing.expectEqualStrings("model", model_turn.get("role").?.string);
+    const fc = model_turn.get("parts").?.array.items[0].object.get("functionCall").?.object;
+    try std.testing.expectEqualStrings("shell", fc.get("name").?.string);
+    try std.testing.expectEqualStrings("pwd", fc.get("args").?.object.get("command").?.string);
+
+    const resp_turn = contents[2].object;
+    try std.testing.expectEqualStrings("user", resp_turn.get("role").?.string);
+    const fr = resp_turn.get("parts").?.array.items[0].object.get("functionResponse").?.object;
+    try std.testing.expectEqualStrings("shell", fr.get("name").?.string);
+    try std.testing.expectEqualStrings("/workspace", fr.get("response").?.object.get("result").?.string);
 }

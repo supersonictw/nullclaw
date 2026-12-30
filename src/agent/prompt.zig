@@ -213,6 +213,12 @@ pub const PromptContext = struct {
     identity_config: ?config_types.IdentityConfig = null,
     observer: ?observability.Observer = null,
     native_tools_enabled: bool = false,
+    /// When true (default), embed dynamic per-turn sections (Conversation Context,
+    /// Telegram group behavior, Current Date & Time) directly in the system prompt.
+    /// `Agent.turn()` sets this to `false` so `history[0]` remains static across
+    /// turns/speakers (preserving provider prefix cache) and injects the dynamic
+    /// context ephemerally on the active turn's user message via `buildDynamicTurnContext`.
+    include_dynamic_context: bool = true,
 };
 
 /// Build a lightweight fingerprint for workspace prompt files.
@@ -298,53 +304,11 @@ pub fn buildSystemPrompt(
     // Attachment marker conventions for channel delivery.
     try appendChannelAttachmentsSection(w);
 
-    // Conversation context section (Signal-specific for now)
-    if (ctx.conversation_context) |cc| {
-        try w.writeAll("## Conversation Context\n\n");
-        if (cc.channel) |ch| {
-            try w.print("- Channel: {s}\n", .{ch});
+    // Conversation context section (optional when dynamic context is injected per-turn)
+    if (ctx.include_dynamic_context) {
+        if (ctx.conversation_context) |cc| {
+            try appendConversationContextSection(w, cc);
         }
-        if (cc.is_group) |ig| {
-            if (ig) {
-                if (cc.group_id) |gid| {
-                    try w.print("- Chat type: group\n", .{});
-                    try w.print("- Group ID: {s}\n", .{gid});
-                } else {
-                    try w.print("- Chat type: group\n", .{});
-                }
-            } else {
-                try w.print("- Chat type: direct message\n", .{});
-            }
-        }
-        if (cc.sender_number) |num| {
-            try w.print("- Sender phone: {s}\n", .{num});
-        }
-        // Show sender identity: "Sender: Name (UUID)" or just "Sender: (UUID)"
-        if (cc.sender_name) |name| {
-            if (cc.sender_uuid) |uuid| {
-                try w.print("- Sender: {s} ({s})\n", .{ name, uuid });
-            } else {
-                try w.print("- Sender: {s}\n", .{name});
-            }
-        } else if (cc.sender_uuid) |uuid| {
-            try w.print("- Sender: ({s})\n", .{uuid});
-        }
-        // Sender identity fields
-        if (cc.sender_id) |sid| {
-            const is_discord = if (cc.channel) |ch| std.ascii.eqlIgnoreCase(ch, "discord") else false;
-            if (is_discord) {
-                try w.print("- Sender Discord ID: {s}\n", .{sid});
-            } else {
-                try w.print("- Sender ID: {s}\n", .{sid});
-            }
-        }
-        if (cc.sender_username) |uname| {
-            try w.print("- Sender username: {s}\n", .{uname});
-        }
-        if (cc.sender_display_name) |dname| {
-            try w.print("- Sender display name: {s}\n", .{dname});
-        }
-        try w.writeAll("\n");
     }
 
     if (ctx.capabilities_section) |section| {
@@ -366,36 +330,9 @@ pub fn buildSystemPrompt(
 
     // Group chat behavior section (Telegram-only for now).
     // The [NO_REPLY] marker is currently suppressed only by the Telegram loop.
-    if (ctx.conversation_context) |cc| {
-        const is_telegram = if (cc.channel) |ch| std.ascii.eqlIgnoreCase(ch, "telegram") else false;
-        if (is_telegram and cc.is_group != null and cc.is_group.?) {
-            try w.writeAll("## Group Chat Behavior\n\n");
-            try w.writeAll("You are in a group chat. Not every message requires a response.\n\n");
-            try w.writeAll("Use the `[NO_REPLY]` marker when:\n");
-            try w.writeAll("- The message is casual chat between other members\n");
-            try w.writeAll("- The message is not directed at you (no question, no @mention)\n");
-            try w.writeAll("- The message is a simple acknowledgment (ok, thanks, haha, etc.)\n");
-            try w.writeAll("- You have nothing meaningful to add to the conversation\n\n");
-            try w.writeAll("When you choose NOT to reply, include `[NO_REPLY]` anywhere in your response. The system will suppress the message.\n\n");
-            try w.writeAll("Examples of when to use `[NO_REPLY]`:\n");
-            try w.writeAll("- \"Anyone online?\" -> `[NO_REPLY]` (unless you're specifically needed)\n");
-            try w.writeAll("- \"lol\" / \"haha\" / emoji reactions -> `[NO_REPLY]`\n");
-            try w.writeAll("- General chit-chat between other members -> `[NO_REPLY]`\n\n");
-
-            // Add schedule tool guidance for Telegram group chats.
-            try w.writeAll("## Scheduled Tasks in Groups\n\n");
-            try w.writeAll("When using the `schedule` tool to create reminders in this group:\n");
-            try w.writeAll("1. Use SIMPLE command like: `echo \"Time is up!\"` or `date`\n");
-            try w.writeAll("2. ALWAYS use double quotes (\") for the command string, not single quotes\n");
-            try w.writeAll("3. The system will AUTOMATICALLY send the result to this group\n");
-            try w.writeAll("4. DO NOT use curl, say, or other methods to send messages manually\n");
-            try w.writeAll("5. DO NOT add any extra commands - just the basic echo\n\n");
-            if (cc.group_id) |gid| {
-                try w.print("Current group ID: `{s}`\n\n", .{gid});
-            }
-            try w.writeAll("Good example (simple, double quotes):\n");
-            try w.writeAll("```\nschedule action=once delay=30m command=\"echo \\\"Time is up!\\\"\"\n```\n\n");
-            try w.writeAll("The command output will be automatically delivered to this chat.\n\n");
+    if (ctx.include_dynamic_context) {
+        if (ctx.conversation_context) |cc| {
+            try appendGroupChatBehaviorSection(w, cc);
         }
     }
 
@@ -406,11 +343,12 @@ pub fn buildSystemPrompt(
     try w.writeAll("- Example: `echo \"Time is up!\"`\n");
     try w.writeAll("- For Telegram chats, results can be auto-delivered when chat context is available\n\n");
 
-    // Web Search guidance
-    try w.writeAll("## External Information and Web Search\n\n");
+    // Execution discipline & external information guidance
+    try w.writeAll("## Tool Execution Discipline\n\n");
+    try w.writeAll("- Whenever a request requires checking reminders/schedules, files, system state, memory, media, or external/web data, invoke the appropriate tool immediately in the same turn.\n");
+    try w.writeAll("- NEVER reply with a deferred promise such as 'Let me check', 'I will look into it', or 'Hold on while I verify' without actually calling the tool in the same response.\n");
+    try w.writeAll("- Execute multi-step investigations to completion before giving the final user-facing answer. Only report verified tool outputs.\n");
     try w.writeAll("- If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n");
-    try w.writeAll("- Do not merely state that you can find the information; execute the tool call in the same turn.\n");
-    try w.writeAll("- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n");
     try w.writeAll("- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n");
 
     // Skills section
@@ -419,8 +357,10 @@ pub fn buildSystemPrompt(
     // Workspace section
     try w.print("## Workspace\n\nWorking directory: `{s}`\n\n", .{ctx.workspace_dir});
 
-    // DateTime section
-    try appendDateTimeSection(w, ctx.timezone);
+    // DateTime section (omitted from static system prompt when injected per-turn)
+    if (ctx.include_dynamic_context) {
+        try appendDateTimeSection(w, ctx.timezone);
+    }
 
     // Runtime section
     try w.print("## Runtime\n\nOS: {s} | Model: {s}\n\n", .{
@@ -790,19 +730,28 @@ fn appendChannelAttachmentsSection(w: anytype) !void {
 
 fn writeToolInstructionsSection(w: anytype, tools: anytype, ctx: PromptContext) !void {
     try w.writeAll("\n## Tool Use Protocol\n\n");
-    try w.writeAll("To use a tool, you MUST wrap a JSON object in <tool_call></tool_call> or [TOOL_CALL][/TOOL_CALL] tags.\n");
-    try w.writeAll("The JSON object MUST contain exactly two fields: \"name\" (string) and \"arguments\" (object).\n\n");
-    try w.writeAll("Example:\n```\n<tool_call>\n{\"name\": \"tool_name\", \"arguments\": {\"param\": \"value\"}}\n</tool_call>\n```\n\n");
-    try w.writeAll("CRITICAL RULES:\n");
-    try w.writeAll("1. ONLY use the format above. NEVER use <invoke>, <function>, or other XML-like formats.\n");
-    try w.writeAll("2. Output actual tags -- never describe steps or give examples.\n");
-    try w.writeAll("3. The internal content MUST be valid JSON. No trailing commas, no unquoted keys.\n\n");
+    if (ctx.native_tools_enabled) {
+        try w.writeAll("Use the API's native structured tool-calling interface to invoke tools.\n");
+        try w.writeAll("Do NOT wrap tool invocations in `<tool_call>` or `<tool_result>` text tags.\n\n");
+    } else {
+        try w.writeAll("To use a tool, you MUST wrap a JSON object in <tool_call></tool_call> or [TOOL_CALL][/TOOL_CALL] tags.\n");
+        try w.writeAll("The JSON object MUST contain exactly two fields: \"name\" (string) and \"arguments\" (object).\n\n");
+        try w.writeAll("Example:\n```\n<tool_call>\n{\"name\": \"tool_name\", \"arguments\": {\"param\": \"value\"}}\n</tool_call>\n```\n\n");
+        try w.writeAll("CRITICAL RULES:\n");
+        try w.writeAll("1. ONLY use the format above. NEVER use <invoke>, <function>, or other XML-like formats.\n");
+        try w.writeAll("2. Output actual tags -- never describe steps or give examples.\n");
+        try w.writeAll("3. The internal content MUST be valid JSON. No trailing commas, no unquoted keys.\n\n");
+    }
     try w.writeAll("CODING GUIDANCE:\n");
     try w.writeAll("- When reading or editing source code, PREFER the Hashline tool suite (`file_read_hashed` and `file_edit_hashed`).\n");
     try w.writeAll("- Use `file_read_hashed` to obtain stable line tags (L<num>:<hash>) and `file_edit_hashed` to apply changes using those tags.\n");
     try w.writeAll("- This protocol ensures deterministic verification and prevents errors from indentation or stale file state.\n\n");
     try w.writeAll("You may use multiple tool calls in a single response. ");
-    try w.writeAll("After tool execution, results appear in <tool_result> tags. ");
+    if (ctx.native_tools_enabled) {
+        try w.writeAll("After tool execution, results are returned as structured tool messages. ");
+    } else {
+        try w.writeAll("After tool execution, results appear in <tool_result> tags. ");
+    }
     try w.writeAll("Continue reasoning with the results until you can give a final answer.\n\n");
     try w.writeAll("Prefer memory tools (memory_recall, memory_list, memory_store, memory_forget) for assistant memory tasks instead of shell/sqlite commands.\n\n");
     try w.writeAll("If the user asks you to remember something across sessions, use `memory_store` before claiming it was saved.\n");
@@ -968,11 +917,117 @@ fn appendSkillsSection(
     }
 }
 
+/// Append conversation metadata (channel, chat type, sender identity).
+pub fn appendConversationContextSection(w: anytype, cc: ConversationContext) !void {
+    try w.writeAll("## Conversation Context\n\n");
+    if (cc.channel) |ch| {
+        try w.print("- Channel: {s}\n", .{ch});
+    }
+    if (cc.is_group) |ig| {
+        if (ig) {
+            if (cc.group_id) |gid| {
+                try w.print("- Chat type: group\n", .{});
+                try w.print("- Group ID: {s}\n", .{gid});
+            } else {
+                try w.print("- Chat type: group\n", .{});
+            }
+        } else {
+            try w.print("- Chat type: direct message\n", .{});
+        }
+    }
+    if (cc.sender_number) |num| {
+        try w.print("- Sender phone: {s}\n", .{num});
+    }
+    // Show sender identity: "Sender: Name (UUID)" or just "Sender: (UUID)"
+    if (cc.sender_name) |name| {
+        if (cc.sender_uuid) |uuid| {
+            try w.print("- Sender: {s} ({s})\n", .{ name, uuid });
+        } else {
+            try w.print("- Sender: {s}\n", .{name});
+        }
+    } else if (cc.sender_uuid) |uuid| {
+        try w.print("- Sender: ({s})\n", .{uuid});
+    }
+    // Sender identity fields
+    if (cc.sender_id) |sid| {
+        const is_discord = if (cc.channel) |ch| std.ascii.eqlIgnoreCase(ch, "discord") else false;
+        if (is_discord) {
+            try w.print("- Sender Discord ID: {s}\n", .{sid});
+        } else {
+            try w.print("- Sender ID: {s}\n", .{sid});
+        }
+    }
+    if (cc.sender_username) |uname| {
+        try w.print("- Sender username: {s}\n", .{uname});
+    }
+    if (cc.sender_display_name) |dname| {
+        try w.print("- Sender display name: {s}\n", .{dname});
+    }
+    try w.writeAll("\n");
+}
+
+/// Append channel-specific group chat behavior guidance when applicable.
+pub fn appendGroupChatBehaviorSection(w: anytype, cc: ConversationContext) !void {
+    const is_telegram = if (cc.channel) |ch| std.ascii.eqlIgnoreCase(ch, "telegram") else false;
+    if (is_telegram and cc.is_group != null and cc.is_group.?) {
+        try w.writeAll("## Group Chat Behavior\n\n");
+        try w.writeAll("You are in a group chat. Not every message requires a response.\n\n");
+        try w.writeAll("Use the `[NO_REPLY]` marker when:\n");
+        try w.writeAll("- The message is casual chat between other members\n");
+        try w.writeAll("- The message is not directed at you (no question, no @mention)\n");
+        try w.writeAll("- The message is a simple acknowledgment (ok, thanks, haha, etc.)\n");
+        try w.writeAll("- You have nothing meaningful to add to the conversation\n\n");
+        try w.writeAll("When you choose NOT to reply, include `[NO_REPLY]` anywhere in your response. The system will suppress the message.\n\n");
+        try w.writeAll("Examples of when to use `[NO_REPLY]`:\n");
+        try w.writeAll("- \"Anyone online?\" -> `[NO_REPLY]` (unless you're specifically needed)\n");
+        try w.writeAll("- \"lol\" / \"haha\" / emoji reactions -> `[NO_REPLY]`\n");
+        try w.writeAll("- General chit-chat between other members -> `[NO_REPLY]`\n\n");
+
+        // Add schedule tool guidance for Telegram group chats.
+        try w.writeAll("## Scheduled Tasks in Groups\n\n");
+        try w.writeAll("When using the `schedule` tool to create reminders in this group:\n");
+        try w.writeAll("1. Use SIMPLE command like: `echo \"Time is up!\"` or `date`\n");
+        try w.writeAll("2. ALWAYS use double quotes (\") for the command string, not single quotes\n");
+        try w.writeAll("3. The system will AUTOMATICALLY send the result to this group\n");
+        try w.writeAll("4. DO NOT use curl, say, or other methods to send messages manually\n");
+        try w.writeAll("5. DO NOT add any extra commands - just the basic echo\n\n");
+        if (cc.group_id) |gid| {
+            try w.print("Current group ID: `{s}`\n\n", .{gid});
+        }
+        try w.writeAll("Good example (simple, double quotes):\n");
+        try w.writeAll("```\nschedule action=once delay=30m command=\"echo \\\"Time is up!\\\"\"\n```\n\n");
+        try w.writeAll("The command output will be automatically delivered to this chat.\n\n");
+    }
+}
+
+/// Build the ephemeral per-turn dynamic context block (date/time + conversation
+/// metadata + channel group guidance) injected onto the active turn's user
+/// message so `history[0]` stays static for provider prefix caching.
+pub fn buildDynamicTurnContext(
+    allocator: std.mem.Allocator,
+    conversation_context: ?ConversationContext,
+    timezone: []const u8,
+) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var buf_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &buf_writer.writer;
+
+    try appendDateTimeSection(w, timezone);
+    if (conversation_context) |cc| {
+        try appendConversationContextSection(w, cc);
+        try appendGroupChatBehaviorSection(w, cc);
+    }
+
+    buf = buf_writer.toArrayList();
+    return try buf.toOwnedSlice(allocator);
+}
+
 /// Append a human-readable date/time section using configured timezone.
 /// Supported timezone values:
 /// - "UTC" (default)
 /// - fixed offsets in format "UTC+HH:MM" or "UTC-HH:MM"
-fn appendDateTimeSection(w: anytype, timezone: []const u8) !void {
+pub fn appendDateTimeSection(w: anytype, timezone: []const u8) !void {
     const offset_secs_opt = config_types.AgentConfig.parseTimezoneOffsetSeconds(timezone);
     const offset_secs = offset_secs_opt orelse 0;
     const adjusted_ts: i64 = std_compat.time.timestamp() + offset_secs;
@@ -1240,6 +1295,8 @@ test "buildToolInstructions omits Parameters when native tools enabled" {
 
     try std.testing.expect(std.mem.indexOf(u8, instructions, "**mock**: A mock tool") != null);
     try std.testing.expect(std.mem.indexOf(u8, instructions, "Parameters:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, instructions, "native structured tool-calling interface") != null);
+    try std.testing.expect(std.mem.indexOf(u8, instructions, "MUST wrap a JSON object") == null);
 }
 
 test "buildToolInstructions includes Parameters when native tools disabled" {
